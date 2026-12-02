@@ -229,9 +229,46 @@ Path selection (existing configuration keys remain supported):
   These now all apply only the upstream delta with a three-way merge, including
   JSON and TOML; they no longer overwrite complete files or all shared keys.
 - `exclude` — never touch these paths (`src/**`, `README.md`, lockfiles, setup workflows).
+- `local_exclude` — never take these paths **from the parent**, whatever the
+  parent's own strategy selects. Empty by default.
 
-The PR also updates the saved SHA, even when the delta only affects excluded
-paths. A dry run applies files locally without advancing this saved SHA.
+`exclude` and `local_exclude` point in opposite directions. `exclude` is read from
+the **source** config: it decides what a template sends to the repos it generates.
+`local_exclude` is read from the **destination** config: it decides what a
+generated repo accepts from its parent. Both live in the same
+`.github/template-sync.yml`, so a nested template needs both without changing
+`exclude`'s meaning: its `exclude` still filters its own children, its
+`local_exclude` filters what it takes from its own parent. `local_exclude` is never
+inherited nor propagated to the repos a template generates.
+
+A matched path is skipped entirely: no addition, no overwrite, no deletion, no
+three-way merge, no `merge_toml`/`merge_json` merge, and no entry in the PR. The
+file stays exactly as it is in the destination. The saved SHA still advances, so a
+locally excluded path never comes back in a later sync.
+
+Patterns use the same glob syntax as `exclude` and are matched against the
+**destination** path, that is after the identity substitution (`mapPath`), because
+that is the path the child repo author sees. As a convenience, a pattern that
+matches the upstream template path also matches. For example, for
+`plugin-template` pulling `kotlin-template`:
+
+```yaml
+# .github/template-sync.yml of plugin-template
+local_exclude:
+  - buildSrc/build.gradle.kts                                   # keep Shadow, drop the version checker
+  - buildSrc/src/main/kotlin/*-kotlin-provided.gradle.kts        # e.g. plugintemplate-kotlin-provided.gradle.kts
+  - buildSrc/src/main/kotlin/CheckNoKotlinRuntimeTask.kt
+  - buildSrc/src/main/kotlin/KotlinRuntimeLeaks.kt
+```
+
+The first entry matters because `buildSrc/build.gradle.kts` is in kotlin-template's
+`three_way` list: without it, each sync would rewrite the dependency block from
+the parent. The second one matches the mapped name; `**/*-kotlin-provided.gradle.kts`
+works as well.
+
+The PR also updates the saved SHA, even when the delta only affects excluded or
+locally excluded paths. A dry run applies files locally without advancing this
+saved SHA.
 
 Built-in identity tokens, derived from the GitHub owner/repo name:
 

@@ -52,6 +52,8 @@ export function defaultConfig() {
     merge_json: [],
     three_way: [...DEFAULT_THREE_WAY],
     exclude: [...DEFAULT_EXCLUDE],
+    // Destination-side opt-out. Never inherited by the repos this one generates.
+    local_exclude: [],
     identity: {
       prefix: "",
       extra: {},
@@ -198,6 +200,7 @@ export function loadConfig(root, { readFile = readFileSync } = {}) {
     "merge_json",
     "three_way",
     "exclude",
+    "local_exclude",
   ]) {
     if (!(field in parsed)) continue;
     let value = parsed[field];
@@ -315,6 +318,20 @@ export function classifyFile(relPath, config) {
   if (config.three_way.some((pattern) => pathMatches(relPath, pattern))) return "three_way";
   if (config.overwrite.some((pattern) => pathMatches(relPath, pattern))) return "overwrite";
   return null;
+}
+
+/**
+ * Paths a repository never accepts from its parent, whatever the parent strategy says.
+ * `local_exclude` belongs to the receiving repository only: it is read from the
+ * destination config, never from the source config, and never propagates to the repos
+ * the destination generates. Patterns match the destination path after identity
+ * mapping (`mapPath`); a pattern matching the template path as written upstream also
+ * matches, which keeps a literal copy-paste of a parent path working.
+ */
+export function isLocallyExcluded(sourceRelPath, destRelPath, config) {
+  return (config.local_exclude ?? []).some(
+    (pattern) => pathMatches(destRelPath, pattern) || pathMatches(sourceRelPath, pattern),
+  );
 }
 
 function splitTomlSections(text) {

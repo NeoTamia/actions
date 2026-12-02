@@ -32,7 +32,24 @@ function fixture(t) {
   const base = commit(source);
   commit(dest);
   const sync = (...args) => main(["--source", source, "--dest", dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", ...args]);
-  return { source, dest, git, put, commit, base, sync };
+  return { root, source, dest, git, put, commit, base, sync };
+}
+
+/** `local_exclude` block for a destination config; patterns are literal globs here. */
+function localExclude(...patterns) {
+  return `local_exclude:\n${patterns.map((pattern) => `  - '${pattern}'\n`).join("")}`;
+}
+
+/** Keep GITHUB_OUTPUT isolated so a test can read the PR body the engine produces. */
+function captureOutput(t, root) {
+  const file = join(root, "github-output.txt");
+  const previous = process.env.GITHUB_OUTPUT;
+  process.env.GITHUB_OUTPUT = file;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_OUTPUT;
+    else process.env.GITHUB_OUTPUT = previous;
+  });
+  return () => readFileSync(file, "utf8");
 }
 
 test("finds the original template tree across unrelated histories", (t) => {
@@ -173,4 +190,94 @@ test("rejects divergent template histories without changing the destination", (t
   f.put(f.source, "other.txt", "divergent\n"); f.commit(f.source);
   assert.throws(() => f.sync(), /history has diverged/);
   assert.equal(f.git(f.dest, "status", "--porcelain"), "");
+});
+
+test("local_exclude keeps new parent files out of the child for good", (t) => {
+  const f = fixture(t);
+  const output = captureOutput(t, f.root);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("protected.txt")); f.commit(f.dest);
+  f.put(f.source, "protected.txt", "upstream\n");
+  const head = f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "protected.txt")), false);
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
+  assert.doesNotMatch(output(), /protected\.txt/);
+  f.commit(f.dest);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "protected.txt")), false);
+  assert.equal(f.git(f.dest, "status", "--porcelain"), "");
+});
+
+test("local_exclude keeps a three-way file the parent rewrote", (t) => {
+  const f = fixture(t);
+  const local = "dependencies {\n    implementation(libs.shadowGradlePlugin)\n}\n";
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "buildSrc/build.gradle.kts", local);
+  f.commit(f.dest);
+  f.put(f.source, ".github/template-sync.yml", "three_way:\n  - buildSrc/build.gradle.kts\n");
+  const baseline = f.commit(f.source);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
+  f.put(f.dest, ".github/template-sync.yml", localExclude("buildSrc/build.gradle.kts")); f.commit(f.dest);
+  f.put(
+    f.source,
+    "buildSrc/build.gradle.kts",
+    "dependencies {\n    implementation(libs.shadowGradlePlugin)\n    implementation(libs.versionCheckerGradlePlugin)\n}\n",
+  );
+  f.commit(f.source);
+  f.sync();
+  assert.equal(readFileSync(join(f.dest, "buildSrc/build.gradle.kts"), "utf8"), local);
+});
+
+test("local_exclude keeps a merge_toml file when the parent bumps a shared key", (t) => {
+  const f = fixture(t);
+  const local = '[versions]\nkotlin = "1.0.0"\npaperweight = "2.0.0"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "gradle/libs.versions.toml", local);
+  f.commit(f.dest);
+  f.put(f.source, ".github/template-sync.yml", "merge_toml:\n  - gradle/libs.versions.toml\n");
+  const baseline = f.commit(f.source);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
+  f.put(f.dest, ".github/template-sync.yml", localExclude("gradle/libs.versions.toml")); f.commit(f.dest);
+  f.put(f.source, "gradle/libs.versions.toml", '[versions]\nkotlin = "2.0.0"\npaperweight = "2.0.0"\n');
+  f.commit(f.source);
+  f.sync();
+  assert.equal(readFileSync(join(f.dest, "gradle/libs.versions.toml"), "utf8"), local);
+});
+
+test("local_exclude keeps a file the parent deleted", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, "app.txt", "first\n\nsecond\n\nthird\n"); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("app.txt")); f.commit(f.dest);
+  rmSync(join(f.source, "template.txt")); f.commit(f.source);
+  f.sync();
+  assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "first\n\nsecond\n\nthird\n");
+});
+
+test("local_exclude matches the destination path after identity mapping", (t) => {
+  const f = fixture(t);
+  const sourcePath = "buildSrc/src/main/kotlin/neotamia-kotlin-provided.gradle.kts";
+  const destPath = "buildSrc/src/main/kotlin/plugintemplate-kotlin-provided.gradle.kts";
+  const local = "plugins {\n    kotlin(\"jvm\")\n    `maven-publish`\n}\n";
+  f.put(f.source, sourcePath, "plugins {\n    kotlin(\"jvm\")\n}\n");
+  f.put(f.dest, destPath, local); f.commit(f.dest);
+  f.put(
+    f.source,
+    ".github/template-sync.yml",
+    'identity:\n  extra:\n    neotamia-kotlin-provided: "{slug}-kotlin-provided"\nthree_way:\n  - buildSrc/src/main/kotlin/*-kotlin-provided.gradle.kts\n',
+  );
+  const baseline = f.commit(f.source);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "NeoTamia/kotlin-template", sha: baseline }));
+  f.put(f.dest, ".github/template-sync.yml", localExclude(destPath)); f.commit(f.dest);
+  f.put(f.source, sourcePath, "plugins {\n    kotlin(\"jvm\")\n    `java-library`\n}\n");
+  f.commit(f.source);
+  const args = ["--source", f.source, "--dest", f.dest, "--dest-repo", "NeoTamia/plugin-template", "--template-repo", "NeoTamia/kotlin-template"];
+  assert.equal(main(args), 0);
+  assert.equal(readFileSync(join(f.dest, destPath), "utf8"), local);
+});
+
+test("the destination exclude never governs what it receives", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, "app.txt", "first\n\nsecond\n\nthird\n"); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", "exclude:\n  - '*.txt'\n"); f.commit(f.dest);
+  f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n"); f.commit(f.source);
+  f.sync();
+  assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "updated\n\nsecond\n\nthird\n");
 });

@@ -8,6 +8,7 @@ import {
   defaultConfig,
   identityFromRepo,
   interpolate,
+  isLocallyExcluded,
   loadConfig,
   mapPath,
   mergeJson,
@@ -297,4 +298,51 @@ overwrite:
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("local_exclude is read like other keys and empty by default", () => {
+  assert.deepEqual(defaultConfig().local_exclude, []);
+  const dir = mkdtempSync(join(tmpdir(), "template-sync-local-exclude-"));
+  try {
+    mkdirSync(join(dir, ".github"));
+    writeFileSync(
+      join(dir, ".github/template-sync.yml"),
+      `local_exclude:
+  - buildSrc/build.gradle.kts
+  - '**/*-kotlin-provided.gradle.kts'
+three_way:
+  - AGENTS.md
+`,
+    );
+    const config = loadConfig(dir);
+    assert.deepEqual(config.local_exclude, [
+      "buildSrc/build.gradle.kts",
+      "**/*-kotlin-provided.gradle.kts",
+    ]);
+    assert.deepEqual(config.three_way, ["AGENTS.md"]);
+    assert.deepEqual(config.exclude, defaultConfig().exclude);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local exclusion matches the mapped destination path", () => {
+  const config = gradleConfig();
+  config.identity.extra["neotamia-kotlin-provided"] = "{slug}-kotlin-provided";
+  const source = identityFromRepo("NeoTamia", "kotlin-template", "NT");
+  const dest = identityFromRepo("NeoTamia", "plugin-template", "NT");
+  const sourcePath = "buildSrc/src/main/kotlin/neotamia-kotlin-provided.gradle.kts";
+  const destPath = mapPath(sourcePath, source, dest, config);
+  assert.equal(destPath, "buildSrc/src/main/kotlin/plugintemplate-kotlin-provided.gradle.kts");
+
+  config.local_exclude = [destPath];
+  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
+  config.local_exclude = ["**/*-kotlin-provided.gradle.kts"];
+  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
+  config.local_exclude = [sourcePath];
+  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
+
+  config.local_exclude = ["buildSrc/build.gradle.kts"];
+  assert.equal(isLocallyExcluded(sourcePath, destPath, config), false);
+  assert.equal(isLocallyExcluded("buildSrc/build.gradle.kts", "buildSrc/build.gradle.kts", config), true);
 });

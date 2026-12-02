@@ -18,6 +18,7 @@ import {
   classifyFile,
   identityFromRepo,
   isBinary,
+  isLocallyExcluded,
   loadConfig,
   mapPath,
   substitute,
@@ -262,13 +263,14 @@ export function main(argv = process.argv.slice(2)) {
   try {
     if (!localSource) cloneSource(parent.repo, parent.ref, sourceRoot, token);
     const sourceConfig = loadConfig(sourceRoot);
+    const destConfig = loadConfig(destRoot);
     const prefix = sourceConfig.identity?.prefix ?? "";
     const [sourceOwner, sourceName] = parent.repo.split("/");
     const [destOwner, destName] = destRepo.split("/");
     const sourceId = identityFromRepo(sourceOwner, sourceName, prefix);
     const destId = identityFromRepo(destOwner, destName, prefix);
     const headSha = gitRevParse(sourceRoot, "HEAD");
-    const ancestorSha = resolveAncestor(sourceRoot, destRoot, parent.repo, loadConfig(destRoot).source_sha);
+    const ancestorSha = resolveAncestor(sourceRoot, destRoot, parent.repo, destConfig.source_sha);
     if (ancestorSha !== headSha && run(["git", "merge-base", "--is-ancestor", "HEAD", ancestorSha], {
       cwd: sourceRoot, check: false,
     }).status === 0) {
@@ -286,6 +288,8 @@ export function main(argv = process.argv.slice(2)) {
     const changedFiles = [];
     const conflicts = [];
     for (const { relPath, strategy } of files) {
+      const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
+      if (isLocallyExcluded(relPath, destRel, destConfig)) continue;
       const { changed, conflict } = applyFile({
         sourceRoot,
         destRoot,
@@ -296,7 +300,6 @@ export function main(argv = process.argv.slice(2)) {
         ancestorSha,
         config: sourceConfig,
       });
-      const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
       if (changed) changedFiles.push(destRel);
       if (conflict) conflicts.push(destRel);
     }
