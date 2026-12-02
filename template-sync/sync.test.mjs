@@ -53,6 +53,15 @@ function captureOutput(t, root) {
   return () => readFileSync(file, "utf8");
 }
 
+/** Collect what the engine logs, so excluded paths can be asserted. */
+function captureLog(t) {
+  const lines = [];
+  t.mock.method(console, "log", (line) => {
+    lines.push(String(line));
+  });
+  return () => lines.join("\n");
+}
+
 test("finds the original template tree across unrelated histories", (t) => {
   const f = fixture(t);
   f.put(f.dest, "custom.txt", "local\n"); f.commit(f.dest);
@@ -196,13 +205,16 @@ test("rejects divergent template histories without changing the destination", (t
 test("local_exclude keeps new parent files out of the child for good", (t) => {
   const f = fixture(t);
   const output = captureOutput(t, f.root);
+  const log = captureLog(t);
   f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "protected.txt")); f.commit(f.dest);
   f.put(f.source, "protected.txt", "upstream\n");
   const head = f.commit(f.source);
   assert.equal(f.sync(), 0);
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
   assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
-  assert.doesNotMatch(output(), /protected\.txt/);
+  assert.match(log(), /locally excluded: protected\.txt/);
+  assert.match(output(), /Updated files:\n- \(state only\)/);
+  assert.match(output(), /`local_exclude`[\s\S]*`protected\.txt`/);
   f.commit(f.dest);
   assert.equal(f.sync(), 0);
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
@@ -306,8 +318,10 @@ test("the same local_exclude blocks only the parent it names", (t) => {
     const baseline = f.commit(f.source);
     f.put(f.dest, STATE_PATH, JSON.stringify({ template: parent, sha: baseline })); f.commit(f.dest);
     f.put(f.source, "lib/build.kts", "shadow 2\n"); f.commit(f.source);
+    const log = captureLog(t);
     assert.equal(f.syncFrom(parent), 0);
     assert.equal(readFileSync(join(f.dest, "lib/build.kts"), "utf8"), kept);
+    if (parent === "Acme/plugin-template") assert.match(log(), /Ignoring local_exclude/);
   }
 });
 

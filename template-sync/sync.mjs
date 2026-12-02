@@ -292,9 +292,14 @@ export function main(argv = process.argv.slice(2)) {
 
     const changedFiles = [];
     const conflicts = [];
+    const localExcluded = [];
     for (const { relPath, strategy } of files) {
       const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
-      if (isLocallyExcluded(destRel, excludePatterns)) continue;
+      if (isLocallyExcluded(destRel, excludePatterns)) {
+        localExcluded.push(destRel);
+        console.log(`locally excluded: ${destRel}`);
+        continue;
+      }
       const { changed, conflict } = applyFile({
         sourceRoot,
         destRoot,
@@ -335,6 +340,12 @@ export function main(argv = process.argv.slice(2)) {
       `(\`${parent.ref}\` @ \`${headSha.slice(0, 12)}\`).\n\n` +
       `Template delta: [\`${ancestorSha.slice(0, 12)}...${headSha.slice(0, 12)}\`](https://github.com/${parent.repo}/compare/${ancestorSha}...${headSha}).\n\n` +
       `Updated files:\n${fileList}\n`;
+    if (localExcluded.length > 0) {
+      body +=
+        "\nSkipped because this repo lists them in `local_exclude`:\n" +
+        localExcluded.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
     if (conflicts.length > 0) {
       body +=
         "\nThis PR contains 3-way merge conflicts in:\n" +
