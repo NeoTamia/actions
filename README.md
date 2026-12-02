@@ -238,33 +238,68 @@ the **source** config: it decides what a template sends to the repos it generate
 generated repo accepts from its parent. Both live in the same
 `.github/template-sync.yml`, so a nested template needs both without changing
 `exclude`'s meaning: its `exclude` still filters its own children, its
-`local_exclude` filters what it takes from its own parent. `local_exclude` is never
-inherited nor propagated to the repos a template generates.
+`local_exclude` filters what it takes from its own parent.
 
-A matched path is skipped entirely: no addition, no overwrite, no deletion, no
-three-way merge, no `merge_toml`/`merge_json` merge, and no entry in the PR. The
+A matched path is skipped entirely: no addition, no update, no deletion and no
+merge, whatever the parent classified it as, and it never appears in the PR. The
 file stays exactly as it is in the destination. The saved SHA still advances, so a
-locally excluded path never comes back in a later sync.
+locally excluded path does not come back in a later sync.
+
+`local_exclude` is pinned to one parent: `local_exclude_parent` must name it,
+otherwise the list is ignored and the job logs why.
+
+```yaml
+local_exclude_parent: NeoTamia/kotlin-template
+local_exclude:
+  - buildSrc/build.gradle.kts
+```
+
+GitHub copies `.github/template-sync.yml` into every repo generated from a
+template, so the copy keeps the list but not the parent. A plugin generated from
+plugin-template pulls plugin-template, which never matches
+`local_exclude_parent: NeoTamia/kotlin-template`, so the copied list is inert
+there. Set the field in each repo that needs it.
 
 Patterns use the same glob syntax as `exclude` and are matched against the
 **destination** path, that is after the identity substitution (`mapPath`), because
-that is the path the child repo author sees. As a convenience, a pattern that
-matches the upstream template path also matches. For example, for
-`plugin-template` pulling `kotlin-template`:
+that is the path the child repo author sees. `template.txt` in the parent is
+`app.txt` in a repo named `app`, and a pattern for one does not match the other. A
+pattern without a folder is matched against the file name at any depth, so
+`Check.kt` covers `buildSrc/src/main/kotlin/Check.kt`.
+
+Illustration of the syntax, for plugin-template pulling kotlin-template (not a
+ready configuration, see the caveats below):
 
 ```yaml
 # .github/template-sync.yml of plugin-template
+local_exclude_parent: NeoTamia/kotlin-template
 local_exclude:
-  - buildSrc/build.gradle.kts                                   # keep Shadow, drop the version checker
-  - buildSrc/src/main/kotlin/*-kotlin-provided.gradle.kts        # e.g. plugintemplate-kotlin-provided.gradle.kts
-  - buildSrc/src/main/kotlin/CheckNoKotlinRuntimeTask.kt
-  - buildSrc/src/main/kotlin/KotlinRuntimeLeaks.kt
+  - buildSrc/build.gradle.kts                             # keep Shadow, drop the checker
+  - '*-kotlin-provided.gradle.kts'                        # plugintemplate-kotlin-provided.gradle.kts
+  - CheckNoKotlinRuntimeTask.kt
+  - KotlinRuntimeLeaks.kt
 ```
 
 The first entry matters because `buildSrc/build.gradle.kts` is in kotlin-template's
-`three_way` list: without it, each sync would rewrite the dependency block from
-the parent. The second one matches the mapped name; `**/*-kotlin-provided.gradle.kts`
-works as well.
+`three_way` list: without it, each sync rewrites the dependency block from the
+parent. The others are file-name patterns, so they follow a rename.
+
+Three limits worth knowing:
+
+- Excluding a file does not exclude what references it. In kotlin-template the root
+  `build.gradle.kts` registers `checkNoKotlinRuntime` against
+  `CheckNoKotlinRuntimeTask`, `*-publish.gradle.kts` depends on that task and
+  `*-kotlin-provided.gradle.kts` uses `KotlinRuntimeLeaks`; all of them are in the
+  parent's `three_way` list and keep syncing. Exclude those too, or the child build
+  fails on code it no longer has. The block above only shows the syntax; working
+  this out for plugin-template is a separate change in that repo.
+- Renames are handled as a deletion plus an addition. A path the parent renames
+  arrives under its new name even when the old one is excluded, and a path renamed
+  *toward* an excluded name disappears from the child. A file-name pattern follows
+  the file; a full path does not.
+- Dropping an exclusion later re-imports nothing by itself. The file was never
+  added, so it comes back at the parent's next change to it, and with no local copy
+  to merge against it arrives as a whole-file conflict in a draft PR.
 
 The PR also updates the saved SHA, even when the delta only affects excluded or
 locally excluded paths. A dry run applies files locally without advancing this
