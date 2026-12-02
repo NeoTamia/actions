@@ -182,6 +182,27 @@ export function parseSimpleYaml(text) {
   return parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value) ? parsed.value : {};
 }
 
+/** A glob list: a block list, a single pattern, or nothing. Anything else is a config error. */
+function globList(field, value) {
+  if (Array.isArray(value)) return value.map((item) => String(item));
+  if (typeof value === "string") {
+    if (value === "[]") return [];
+    if (value.startsWith("[")) {
+      throw new Error(`${field}: expected a block list, got the flow sequence ${value}; use one "- pattern" line per entry`);
+    }
+    return value === "" ? [] : [value];
+  }
+  if (typeof value === "number" || typeof value === "boolean") return [String(value)];
+  throw new Error(`${field}: expected a list of glob patterns, got ${JSON.stringify(value)}`);
+}
+
+/** A single `owner/repo`; the parser returns an empty list for a key with no value. */
+function repoName(field, value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length === 0) return "";
+  throw new Error(`${field}: expected a single "owner/repo", got ${JSON.stringify(value)}`);
+}
+
 export function loadConfig(root, { readFile = readFileSync } = {}) {
   const config = defaultConfig();
   let text;
@@ -202,15 +223,17 @@ export function loadConfig(root, { readFile = readFileSync } = {}) {
     "merge_json",
     "three_way",
     "exclude",
-    "local_exclude",
-    "local_exclude_parent",
   ]) {
     if (!(field in parsed)) continue;
     let value = parsed[field];
-    if ((field === "source" || field === "source_ref" || field === "local_exclude_parent") && Array.isArray(value) && value.length === 0) {
+    if ((field === "source" || field === "source_ref") && Array.isArray(value) && value.length === 0) {
       value = "";
     }
     config[field] = value;
+  }
+  if ("local_exclude" in parsed) config.local_exclude = globList("local_exclude", parsed.local_exclude);
+  if ("local_exclude_parent" in parsed) {
+    config.local_exclude_parent = repoName("local_exclude_parent", parsed.local_exclude_parent);
   }
   if (parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)) {
     if (typeof parsed.identity.prefix === "string") {

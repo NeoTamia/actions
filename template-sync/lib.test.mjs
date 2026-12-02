@@ -45,6 +45,18 @@ function gradleConfig() {
   return config;
 }
 
+/** Parse a config body without a repository around it. */
+function parseConfig(text) {
+  const dir = mkdtempSync(join(tmpdir(), "template-sync-config-"));
+  try {
+    mkdirSync(join(dir, ".github"));
+    writeFileSync(join(dir, ".github/template-sync.yml"), text);
+    return loadConfig(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("tree glob matches wrapper files", () => {
   assert.equal(pathMatches("gradle/wrapper/gradle-wrapper.properties", "gradle/wrapper/**"), true);
   assert.equal(pathMatches("gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/**"), true);
@@ -366,4 +378,30 @@ test("local_exclude applies only to the parent it names", () => {
   const empty = defaultConfig();
   empty.local_exclude_parent = "NeoTamia/kotlin-template";
   assert.deepEqual(localExcludePatterns(empty, "NeoTamia/kotlin-template"), []);
+});
+
+test("local_exclude accepts a single pattern and rejects what the parser cannot read", () => {
+  assert.deepEqual(parseConfig("local_exclude:\n").local_exclude, []);
+  assert.deepEqual(parseConfig("local_exclude: []\n").local_exclude, []);
+  assert.deepEqual(parseConfig("local_exclude: a.txt\n").local_exclude, ["a.txt"]);
+  assert.deepEqual(parseConfig("local_exclude:\n  - 2024\n").local_exclude, ["2024"]);
+  assert.deepEqual(
+    parseConfig("local_exclude:\n  - a.txt\n  - 'Check.kt'\n").local_exclude,
+    ["a.txt", "Check.kt"],
+  );
+
+  assert.throws(() => parseConfig("local_exclude: [a.txt, b.txt]\n"), /local_exclude.*block list/);
+  assert.throws(() => parseConfig("local_exclude:\n  a: b\n"), /local_exclude.*glob patterns/);
+});
+
+test("local_exclude_parent must be a single repository", () => {
+  assert.equal(parseConfig("local_exclude_parent:\n").local_exclude_parent, "");
+  assert.equal(
+    parseConfig("local_exclude_parent: NeoTamia/kotlin-template\n").local_exclude_parent,
+    "NeoTamia/kotlin-template",
+  );
+  assert.throws(
+    () => parseConfig("local_exclude_parent:\n  - a\n  - b\n"),
+    /local_exclude_parent.*"owner\/repo"/,
+  );
 });

@@ -283,6 +283,16 @@ test("the destination exclude never governs what it receives", (t) => {
   assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "updated\n\nsecond\n\nthird\n");
 });
 
+test("a single local_exclude pattern no longer crashes the sync", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, "app.txt", "first\n\nsecond\n\nthird\n"); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", "local_exclude_parent: Acme/template\nlocal_exclude: app.txt\n");
+  f.commit(f.dest);
+  f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n"); f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "first\n\nsecond\n\nthird\n");
+});
+
 test("the same local_exclude blocks only the parent it names", (t) => {
   // GitHub copies .github/template-sync.yml into every generated repo, so a plugin
   // made from plugin-template inherits the list while its own parent changes.
