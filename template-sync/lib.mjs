@@ -52,8 +52,10 @@ export function defaultConfig() {
     merge_json: [],
     three_way: [...DEFAULT_THREE_WAY],
     exclude: [...DEFAULT_EXCLUDE],
-    // Destination-side opt-out. Never inherited by the repos this one generates.
+    // Destination-side opt-out. `local_exclude_parent` names the only parent these
+    // patterns apply to, because GitHub copies this file into every generated repo.
     local_exclude: [],
+    local_exclude_parent: "",
     identity: {
       prefix: "",
       extra: {},
@@ -201,10 +203,11 @@ export function loadConfig(root, { readFile = readFileSync } = {}) {
     "three_way",
     "exclude",
     "local_exclude",
+    "local_exclude_parent",
   ]) {
     if (!(field in parsed)) continue;
     let value = parsed[field];
-    if ((field === "source" || field === "source_ref") && Array.isArray(value) && value.length === 0) {
+    if ((field === "source" || field === "source_ref" || field === "local_exclude_parent") && Array.isArray(value) && value.length === 0) {
       value = "";
     }
     config[field] = value;
@@ -321,17 +324,26 @@ export function classifyFile(relPath, config) {
 }
 
 /**
- * Paths a repository never accepts from its parent, whatever the parent strategy says.
- * `local_exclude` belongs to the receiving repository only: it is read from the
- * destination config, never from the source config, and never propagates to the repos
- * the destination generates. Patterns match the destination path after identity
- * mapping (`mapPath`); a pattern matching the template path as written upstream also
- * matches, which keeps a literal copy-paste of a parent path working.
+ * Patterns the destination refuses from this parent, empty unless `local_exclude_parent`
+ * names it. GitHub copies `.github/template-sync.yml` into every repo generated from this
+ * one, so an unscoped list would block the same paths in the child's own sync, whose
+ * parent is different.
  */
-export function isLocallyExcluded(sourceRelPath, destRelPath, config) {
-  return (config.local_exclude ?? []).some(
-    (pattern) => pathMatches(destRelPath, pattern) || pathMatches(sourceRelPath, pattern),
-  );
+export function localExcludePatterns(config, parentRepo) {
+  const patterns = config.local_exclude ?? [];
+  const scope = config.local_exclude_parent ?? "";
+  if (!scope || patterns.length === 0) return [];
+  return scope.toLowerCase() === String(parentRepo ?? "").toLowerCase() ? patterns : [];
+}
+
+/**
+ * A destination path matching `local_exclude` is never taken from the parent, whatever
+ * the parent strategy says: no addition, no update, no deletion, no merge. Patterns are
+ * matched on the destination path only, that is after `mapPath`, because that is the path
+ * the child repo author sees. A pattern without a folder matches the file name anywhere.
+ */
+export function isLocallyExcluded(destRelPath, patterns) {
+  return patterns.some((pattern) => pathMatches(destRelPath, pattern));
 }
 
 function splitTomlSections(text) {

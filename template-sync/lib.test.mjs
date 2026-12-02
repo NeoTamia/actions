@@ -10,6 +10,7 @@ import {
   interpolate,
   isLocallyExcluded,
   loadConfig,
+  localExcludePatterns,
   mapPath,
   mergeJson,
   mergeToml,
@@ -302,12 +303,14 @@ overwrite:
 
 test("local_exclude is read like other keys and empty by default", () => {
   assert.deepEqual(defaultConfig().local_exclude, []);
+  assert.equal(defaultConfig().local_exclude_parent, "");
   const dir = mkdtempSync(join(tmpdir(), "template-sync-local-exclude-"));
   try {
     mkdirSync(join(dir, ".github"));
     writeFileSync(
       join(dir, ".github/template-sync.yml"),
-      `local_exclude:
+      `local_exclude_parent: NeoTamia/kotlin-template
+local_exclude:
   - buildSrc/build.gradle.kts
   - '**/*-kotlin-provided.gradle.kts'
 three_way:
@@ -315,6 +318,7 @@ three_way:
 `,
     );
     const config = loadConfig(dir);
+    assert.equal(config.local_exclude_parent, "NeoTamia/kotlin-template");
     assert.deepEqual(config.local_exclude, [
       "buildSrc/build.gradle.kts",
       "**/*-kotlin-provided.gradle.kts",
@@ -335,14 +339,31 @@ test("local exclusion matches the mapped destination path", () => {
   const destPath = mapPath(sourcePath, source, dest, config);
   assert.equal(destPath, "buildSrc/src/main/kotlin/plugintemplate-kotlin-provided.gradle.kts");
 
-  config.local_exclude = [destPath];
-  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
-  config.local_exclude = ["**/*-kotlin-provided.gradle.kts"];
-  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
-  config.local_exclude = [sourcePath];
-  assert.equal(isLocallyExcluded(sourcePath, destPath, config), true);
+  assert.equal(isLocallyExcluded(destPath, [destPath]), true);
+  assert.equal(isLocallyExcluded(destPath, ["**/*-kotlin-provided.gradle.kts"]), true);
+  // A pattern without a folder matches the file name anywhere, which survives a rename.
+  assert.equal(isLocallyExcluded(destPath, ["*-kotlin-provided.gradle.kts"]), true);
+  assert.equal(isLocallyExcluded("lib/tasks/Check.kt", ["Check.kt"]), true);
 
-  config.local_exclude = ["buildSrc/build.gradle.kts"];
-  assert.equal(isLocallyExcluded(sourcePath, destPath, config), false);
-  assert.equal(isLocallyExcluded("buildSrc/build.gradle.kts", "buildSrc/build.gradle.kts", config), true);
+  // The template path is not what the child repo author sees.
+  assert.equal(isLocallyExcluded(destPath, [sourcePath]), false);
+  assert.equal(isLocallyExcluded(destPath, ["buildSrc/build.gradle.kts"]), false);
+  assert.equal(isLocallyExcluded("buildSrc/build.gradle.kts", ["buildSrc/build.gradle.kts"]), true);
+});
+
+test("local_exclude applies only to the parent it names", () => {
+  const config = defaultConfig();
+  config.local_exclude = ["lib/build.kts"];
+  assert.deepEqual(localExcludePatterns(config, "NeoTamia/kotlin-template"), []);
+
+  config.local_exclude_parent = "NeoTamia/kotlin-template";
+  assert.deepEqual(localExcludePatterns(config, "NeoTamia/kotlin-template"), ["lib/build.kts"]);
+  assert.deepEqual(localExcludePatterns(config, "neotamia/KOTLIN-template"), ["lib/build.kts"]);
+  // A repo generated from this one inherits the config by copy, but not this parent.
+  assert.deepEqual(localExcludePatterns(config, "NeoTamia/plugin-template"), []);
+  assert.deepEqual(localExcludePatterns(config, ""), []);
+
+  const empty = defaultConfig();
+  empty.local_exclude_parent = "NeoTamia/kotlin-template";
+  assert.deepEqual(localExcludePatterns(empty, "NeoTamia/kotlin-template"), []);
 });

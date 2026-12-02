@@ -20,6 +20,7 @@ import {
   isBinary,
   isLocallyExcluded,
   loadConfig,
+  localExcludePatterns,
   mapPath,
   substitute,
   threeWayMerge,
@@ -264,6 +265,10 @@ export function main(argv = process.argv.slice(2)) {
     if (!localSource) cloneSource(parent.repo, parent.ref, sourceRoot, token);
     const sourceConfig = loadConfig(sourceRoot);
     const destConfig = loadConfig(destRoot);
+    const excludePatterns = localExcludePatterns(destConfig, parent.repo);
+    if (destConfig.local_exclude.length > 0 && excludePatterns.length === 0) {
+      console.log(`Ignoring local_exclude: it applies to ${destConfig.local_exclude_parent || "an unset local_exclude_parent"}, not ${parent.repo}`);
+    }
     const prefix = sourceConfig.identity?.prefix ?? "";
     const [sourceOwner, sourceName] = parent.repo.split("/");
     const [destOwner, destName] = destRepo.split("/");
@@ -289,7 +294,7 @@ export function main(argv = process.argv.slice(2)) {
     const conflicts = [];
     for (const { relPath, strategy } of files) {
       const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
-      if (isLocallyExcluded(relPath, destRel, destConfig)) continue;
+      if (isLocallyExcluded(destRel, excludePatterns)) continue;
       const { changed, conflict } = applyFile({
         sourceRoot,
         destRoot,

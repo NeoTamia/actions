@@ -32,12 +32,13 @@ function fixture(t) {
   const base = commit(source);
   commit(dest);
   const sync = (...args) => main(["--source", source, "--dest", dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", ...args]);
-  return { root, source, dest, git, put, commit, base, sync };
+  const syncFrom = (repo, ...args) => main(["--source", source, "--dest", dest, "--dest-repo", "Acme/app", "--template-repo", repo, ...args]);
+  return { root, source, dest, git, put, commit, base, sync, syncFrom };
 }
 
 /** `local_exclude` block for a destination config; patterns are literal globs here. */
-function localExclude(...patterns) {
-  return `local_exclude:\n${patterns.map((pattern) => `  - '${pattern}'\n`).join("")}`;
+function localExclude(parent, ...patterns) {
+  return `local_exclude_parent: ${parent}\nlocal_exclude:\n${patterns.map((pattern) => `  - '${pattern}'\n`).join("")}`;
 }
 
 /** Keep GITHUB_OUTPUT isolated so a test can read the PR body the engine produces. */
@@ -195,7 +196,7 @@ test("rejects divergent template histories without changing the destination", (t
 test("local_exclude keeps new parent files out of the child for good", (t) => {
   const f = fixture(t);
   const output = captureOutput(t, f.root);
-  f.put(f.dest, ".github/template-sync.yml", localExclude("protected.txt")); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "protected.txt")); f.commit(f.dest);
   f.put(f.source, "protected.txt", "upstream\n");
   const head = f.commit(f.source);
   assert.equal(f.sync(), 0);
@@ -216,7 +217,7 @@ test("local_exclude keeps a three-way file the parent rewrote", (t) => {
   f.put(f.source, ".github/template-sync.yml", "three_way:\n  - buildSrc/build.gradle.kts\n");
   const baseline = f.commit(f.source);
   f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
-  f.put(f.dest, ".github/template-sync.yml", localExclude("buildSrc/build.gradle.kts")); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "buildSrc/build.gradle.kts")); f.commit(f.dest);
   f.put(
     f.source,
     "buildSrc/build.gradle.kts",
@@ -235,7 +236,7 @@ test("local_exclude keeps a merge_toml file when the parent bumps a shared key",
   f.put(f.source, ".github/template-sync.yml", "merge_toml:\n  - gradle/libs.versions.toml\n");
   const baseline = f.commit(f.source);
   f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
-  f.put(f.dest, ".github/template-sync.yml", localExclude("gradle/libs.versions.toml")); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "gradle/libs.versions.toml")); f.commit(f.dest);
   f.put(f.source, "gradle/libs.versions.toml", '[versions]\nkotlin = "2.0.0"\npaperweight = "2.0.0"\n');
   f.commit(f.source);
   f.sync();
@@ -245,7 +246,7 @@ test("local_exclude keeps a merge_toml file when the parent bumps a shared key",
 test("local_exclude keeps a file the parent deleted", (t) => {
   const f = fixture(t);
   f.put(f.dest, "app.txt", "first\n\nsecond\n\nthird\n"); f.commit(f.dest);
-  f.put(f.dest, ".github/template-sync.yml", localExclude("app.txt")); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "app.txt")); f.commit(f.dest);
   rmSync(join(f.source, "template.txt")); f.commit(f.source);
   f.sync();
   assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "first\n\nsecond\n\nthird\n");
@@ -265,7 +266,7 @@ test("local_exclude matches the destination path after identity mapping", (t) =>
   );
   const baseline = f.commit(f.source);
   f.put(f.dest, STATE_PATH, JSON.stringify({ template: "NeoTamia/kotlin-template", sha: baseline }));
-  f.put(f.dest, ".github/template-sync.yml", localExclude(destPath)); f.commit(f.dest);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("NeoTamia/kotlin-template", destPath)); f.commit(f.dest);
   f.put(f.source, sourcePath, "plugins {\n    kotlin(\"jvm\")\n    `java-library`\n}\n");
   f.commit(f.source);
   const args = ["--source", f.source, "--dest", f.dest, "--dest-repo", "NeoTamia/plugin-template", "--template-repo", "NeoTamia/kotlin-template"];
@@ -280,4 +281,46 @@ test("the destination exclude never governs what it receives", (t) => {
   f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n"); f.commit(f.source);
   f.sync();
   assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "updated\n\nsecond\n\nthird\n");
+});
+
+test("the same local_exclude blocks only the parent it names", (t) => {
+  // GitHub copies .github/template-sync.yml into every generated repo, so a plugin
+  // made from plugin-template inherits the list while its own parent changes.
+  const config = "three_way:\n  - 'lib/**'\n" + localExclude("Acme/template", "lib/build.kts");
+  for (const [parent, kept] of [["Acme/template", "shadow 1\n"], ["Acme/plugin-template", "shadow 2\n"]]) {
+    const f = fixture(t);
+    for (const cwd of [f.source, f.dest]) {
+      f.put(cwd, ".github/template-sync.yml", config);
+      f.put(cwd, "lib/build.kts", "shadow 1\n");
+    }
+    const baseline = f.commit(f.source);
+    f.put(f.dest, STATE_PATH, JSON.stringify({ template: parent, sha: baseline })); f.commit(f.dest);
+    f.put(f.source, "lib/build.kts", "shadow 2\n"); f.commit(f.source);
+    assert.equal(f.syncFrom(parent), 0);
+    assert.equal(readFileSync(join(f.dest, "lib/build.kts"), "utf8"), kept);
+  }
+});
+
+test("an upstream path pattern does not block a different destination file", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, "app.txt", "first\n\nsecond\n\nthird\n"); f.commit(f.dest);
+  // `template.txt` is the parent path; on this side the same file is app.txt.
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "template.txt")); f.commit(f.dest);
+  f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n"); f.commit(f.source);
+  f.sync();
+  assert.equal(readFileSync(join(f.dest, "app.txt"), "utf8"), "updated\n\nsecond\n\nthird\n");
+});
+
+test("a name-only pattern keeps a renamed parent file out", (t) => {
+  const f = fixture(t);
+  f.put(f.source, ".github/template-sync.yml", "three_way:\n  - 'lib/**'\n");
+  f.put(f.source, "lib/Check.kt", "upstream\n");
+  const baseline = f.commit(f.source);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "Check.kt")); f.commit(f.dest);
+  mkdirSync(join(f.source, "lib/tasks"));
+  f.git(f.source, "mv", "lib/Check.kt", "lib/tasks/Check.kt"); f.commit(f.source);
+  f.sync();
+  assert.equal(existsSync(join(f.dest, "lib/Check.kt")), false);
+  assert.equal(existsSync(join(f.dest, "lib/tasks/Check.kt")), false);
 });
