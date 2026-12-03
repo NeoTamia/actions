@@ -282,7 +282,7 @@ local_exclude:
 
 The first entry matters because `buildSrc/build.gradle.kts` is in kotlin-template's
 `three_way` list: without it, each sync rewrites the dependency block from the
-parent. The others are file-name patterns, so they follow a rename.
+parent. The others are file-name patterns, so they follow a directory move that keeps the name.
 
 Three limits worth knowing:
 
