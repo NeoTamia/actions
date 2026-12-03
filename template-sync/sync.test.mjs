@@ -566,6 +566,13 @@ test("a co-authored-by trailer does not make a bot commit human", (t) => {
   assert.deepEqual(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }), { skip: false });
 });
 
+test("a full page of bot commits blocks the sync: the next page is unread", (t) => {
+  fakeGh(t, { commits: Array.from({ length: 100 }, () => commitBy(BOT_AUTHOR)) });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /100 commits/);
+});
+
 test("GITHUB_ACTOR never decides whose commit it is", (t) => {
   process.env.GITHUB_ACTOR = "alwyn974";
   t.after(() => delete process.env.GITHUB_ACTOR);

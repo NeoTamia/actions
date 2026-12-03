@@ -197,6 +197,13 @@ export function syncPullRequestGuard({ destRepo, token, branch = SYNC_BRANCH, ap
   for (const pullRequest of pullRequests) {
     const url = pullRequest.url || `${destRepo} pull request #${pullRequest.number}`;
     const commits = api(["api", `repos/${destRepo}/pulls/${pullRequest.number}/commits?per_page=100`], token, { check: false });
+    // One page holds 100 commits: a full page may hide a human commit on the next one.
+    if (Array.isArray(commits) && commits.length >= 100) {
+      return {
+        skip: true,
+        reason: `The open pull request ${url} has 100 commits or more, too many to check them all. Close it: this run would force-push over it.`,
+      };
+    }
     if (!Array.isArray(commits)) {
       return {
         skip: true,

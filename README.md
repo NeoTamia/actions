@@ -379,8 +379,8 @@ An open sync pull request is respected:
   author counts: `create-pull-request` commits as
   `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`,
   and a `Co-authored-by` trailer does not make a commit human. If the open pull
-  requests or their commits cannot be read at all, the sync is blocked rather than
-  risking them. A sync pull request opened by an older version of this workflow
+  requests or their commits cannot be read at all, or a pull request holds 100
+  commits or more (one page), the sync is blocked rather than risking them. A sync pull request opened by an older version of this workflow
   was committed as whoever triggered the run, so it blocks every run: close it
   once the caller moves to this version;
 - the workflow only ever *drafts* the pull request, while the sync has conflicts,
