@@ -209,10 +209,17 @@ history into the selected source branch first.
 
 The PR contains one squash commit with the cumulative template delta since the
 last sync, restricted to configured paths and with the destination identity
-substituted. All selected files use a real three-way merge; local customizations
-are preserved and overlapping changes produce conflict markers in a draft PR.
-Template deletions are propagated; renames are handled as a deletion and addition.
-Conflicting binary changes stop the job for manual resolution.
+substituted. Local customizations are preserved, and overlapping changes produce
+conflict markers in a draft pull request. Template deletions are propagated;
+renames are handled as a deletion and addition.
+
+A file that cannot be merged as text is never a reason to stop the run:
+a binary file the destination changed is left as it is and reported in the PR
+body, and a symlink in the template is reported instead of being written as a
+regular file. Added and updated files keep the template's file mode, so an
+executable script stays executable, and a mode-only change (same content, exec
+bit dropped) is applied. A conflict a human has to look at always opens or
+updates the pull request, even when it is the only thing in the delta.
 
 The baseline is `.github/template-sync-state.json` after the first merged sync.
 For the first run, the engine finds the template commit whose tree exactly matches
@@ -220,14 +227,45 @@ the generated repository's initial commit. The destination checkout therefore
 needs its full history. If no exact match exists, set `source_sha:` in the
 destination `.github/template-sync.yml` to the full SHA of the template version
 originally used (or last integrated manually). The job fails rather than guessing
-an ancestor. A saved baseline must belong to the configured template and share a direct
-ancestry relationship with its current head.
+an ancestor. A saved baseline must name the configured template and share a direct
+ancestry relationship with its current head; otherwise the message says whether a
+state file or `source_sha` is the one to fix.
+
+GitHub copies `.github/template-sync-state.json` into every repo generated from a
+template, so a fresh generated repo starts with the state of its grandparent (a
+plugin carries `NeoTamia/kotlin-template`). That state is ignored with a log line
+and the engine falls back to the tree match above, so the first sync of a
+generated repo works. The save is then rewritten with the real parent. The
+template's own state file is never synced either.
 
 Path selection (existing configuration keys remain supported):
 
-- `overwrite`, `merge_toml`, `merge_json`, `three_way` — include matching paths.
-  These now all apply only the upstream delta with a three-way merge, including
-  JSON and TOML; they no longer overwrite complete files or all shared keys.
+- `overwrite` — the destination takes the parent's file as it is, local
+  divergences included. **Empty by default**: the shared org files
+  (`.editorconfig`, `.github/renovate.json5`, issue and PR templates,
+  `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`) are in `three_way` by default so a repo
+  keeps its own edits. Ask for `overwrite` when losing them is what you want.
+- `merge_toml` — per key, inside each `[table]`: the destination keeps its order,
+  comments and formatting, a key changed on one side takes that side, and a key
+  changed differently on both sides gets conflict markers around that line only.
+  A key the parent adds is appended to its table; a key it deletes is removed
+  unless the destination changed it. Tables and keys are matched by name, not by
+  spelling: `[ versions ]` and `[versions]`, or `"kotlin"` and `kotlin`, are the
+  same. Multi-line values (arrays, inline tables) are read as one value; a file
+  using multi-line string literals falls back to the line merge.
+- A key or a whole table **the destination deleted while the parent changed it**
+  is a conflict: the deleted side is empty and the parent's version is shown
+  between the markers, so it is never re-added behind your back. Delete versus
+  unchanged stays deleted. So two adjacent keys bumped on each side no longer
+  conflict, and a key added on both sides is never emitted twice. Repeated
+  headers (`[[bin]]`) are matched by occurrence, so a parent that inserts one at
+  the top pairs it with the wrong element: those still conflict.
+- `merge_json` — recursively over objects; arrays and scalars are atomic values.
+  The output keeps the destination indent and trailing newline, and a `__proto__`
+  key is data like any other. A key changed differently on both sides cannot be
+  written without breaking the file, so that file falls back to the line merge
+  and is listed in the PR body as merged line by line (it may carry no markers).
+- `three_way` — a line-based three-way merge.
 - `exclude` — never touch these paths (`src/**`, `README.md`, lockfiles, setup workflows).
 - `local_exclude` — never take these paths **from the parent**, whatever the
   parent's own strategy selects. Empty by default.
@@ -303,9 +341,59 @@ Three limits worth knowing:
   added, so it comes back at the parent's next change to it, and with no local copy
   to merge against it arrives as a whole-file conflict in a draft PR.
 
-The PR also updates the saved SHA, even when the delta only affects excluded or
-locally excluded paths. A dry run applies files locally without advancing this
-saved SHA.
+The saved SHA lives in the pull request, so it only advances when one is opened. A
+pull request is skipped only when **nothing in the delta could ever be applied**:
+every path is unselected by the config or refused by `local_exclude`. In that case
+the next run recomputes the same delta and skips it again, which is harmless.
+
+As soon as a selected path changed upstream, the pull request is opened even when
+there is nothing to write — say both sides' Renovate already bumped `kotlin` to
+2.4. The PR then only advances the saved SHA, and that matters: without it the next
+delta would start from 2.3 and turn the parent's 2.5 into a false conflict. A dry
+run applies files locally without advancing the SHA at all.
+
+`.github/template-sync.yml` is parsed as YAML, and a mistake is an error rather
+than a silently ignored setting:
+
+- an unknown top-level key fails the run, naming the key and listing the valid
+  ones (`source`, `source_ref`, `source_sha`, `prefer_branch`, `overwrite`,
+  `merge_toml`, `merge_json`, `three_way`, `exclude`, `local_exclude`,
+  `local_exclude_parent`, `identity`) — a typo like `three-way:` no longer drops a
+  whole strategy. The same check applies to `identity`
+  (`prefix`, `extra`, `owner_files`), so `extras:` is caught too;
+- a duplicated key fails the run, and so does a YAML syntax error (a tab in the
+  indentation, an unclosed sequence), with the file and line;
+- list fields take a block list, a flow sequence (`three_way: [AGENTS.md]`), a
+  single pattern, or nothing; anything else is a config error;
+- every scalar is read as written, never as a number or a bool: `source_ref: 2`
+  reaches git as `"2"` and `source_sha: 1234567e10` keeps its exact text instead
+  of becoming `12345670000000000`.
+
+An open sync pull request is respected:
+
+- if `chore/template-sync` carries a commit a human authored (a conflict
+  resolution someone pushed), the run logs a warning, writes the reason to the job
+  summary and exits without touching anything: it would force-push over them.
+  Resolve or close that PR first. A dry run is never blocked. Only the commit
+  author counts: `create-pull-request` commits as
+  `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`,
+  and a `Co-authored-by` trailer does not make a commit human. If the open pull
+  requests or their commits cannot be read at all, the sync is blocked rather than
+  risking them. A sync pull request opened by an older version of this workflow
+  was committed as whoever triggered the run, so it blocks every run: close it
+  once the caller moves to this version;
+- the workflow only ever *drafts* the pull request, while the sync has conflicts,
+  on every run and not only when it is created. It never marks it ready: a human
+  who read the conflicts marks it ready themselves. An explicit `draft_pr: true`
+  wins as well;
+- two runs of the same repository never overlap: the workflow uses a concurrency
+  group per repository.
+
+The engine has one runtime dependency, [`yaml`](https://eemeli.org/yaml/), pinned
+in `template-sync/package.json` with a lockfile. Both `template-sync.yml` and
+`template-sync-test.yml` install it with `npm ci` on Node 24, so a version bump
+comes from Renovate like any other dependency. Run the tests with
+`node --test template-sync/*.test.mjs` after `npm ci --prefix template-sync`.
 
 Built-in identity tokens, derived from the GitHub owner/repo name:
 
