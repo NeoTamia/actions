@@ -241,8 +241,8 @@ generated repo accepts from its parent. Both live in the same
 `local_exclude` filters what it takes from its own parent.
 
 A matched path is skipped entirely: no addition, no update, no deletion and no
-merge, whatever the parent classified it as, and it never appears in the PR. The
-file stays exactly as it is in the destination. The saved SHA still advances, so a
+merge, whatever the parent classified it as, so it never appears in the PR's
+changed files; the PR body lists it under the skipped paths instead. The file stays exactly as it is in the destination. The saved SHA still advances, so a
 locally excluded path does not come back in a later sync.
 
 `local_exclude` is pinned to one parent: `local_exclude_parent` must name it,
@@ -282,7 +282,7 @@ local_exclude:
 
 The first entry matters because `buildSrc/build.gradle.kts` is in kotlin-template's
 `three_way` list: without it, each sync rewrites the dependency block from the
-parent. The others are file-name patterns, so they follow a directory move that keeps the name.
+parent. The others are file-name patterns, so they still match after a directory move that keeps the name.
 
 Three limits worth knowing:
 
@@ -293,11 +293,12 @@ Three limits worth knowing:
   parent's `three_way` list and keep syncing. Exclude those too, or the child build
   fails on code it no longer has. The block above only shows the syntax; working
   this out for plugin-template is a separate change in that repo.
-- Renames are handled as a deletion plus an addition. A path the parent renames
-  arrives under its new name even when the old one is excluded, and a path renamed
-  *toward* an excluded name disappears from the child. A file-name pattern follows
-  the file across directory moves while its name still matches; a full path does
-  not, and a rename to a name the pattern does not match is imported.
+- Renames are handled as a deletion plus an addition, and each path is checked on
+  its own: an excluded old path is not deleted, an excluded new path is not added.
+  A rename away from an excluded path adds the new file next to the old one, which
+  stays. A rename onto an excluded path deletes the old file and adds nothing. When
+  both paths match, as a file-name pattern does across a directory move, the old
+  file stays where it is and the new one never arrives.
 - Dropping an exclusion later re-imports nothing by itself. The file was never
   added, so it comes back at the parent's next change to it, and with no local copy
   to merge against it arrives as a whole-file conflict in a draft PR.
