@@ -258,9 +258,15 @@ Path selection (existing configuration keys remain supported):
   is a conflict: the deleted side is empty and the parent's version is shown
   between the markers, so it is never re-added behind your back. Delete versus
   unchanged stays deleted. So two adjacent keys bumped on each side no longer
-  conflict, and a key added on both sides is never emitted twice. Repeated
-  headers (`[[bin]]`) are matched by occurrence, so a parent that inserts one at
-  the top pairs it with the wrong element: those still conflict.
+  conflict, and a key added on both sides is never emitted twice. A quoted key
+  with a dot (`"a.b"`) stays a different key from the path `a.b`.
+- Repeated headers (`[[bin]]`) are only told apart by their place in the file. A
+  file with them merges by key only while all three versions list the same tables
+  in the same order; once a side adds, removes or moves a table, the whole file
+  falls back to the line merge and is listed in the PR body for review.
+- A file the destination deleted while the parent changed it is a conflict for
+  `merge_toml` and `merge_json` as well: it goes through the line merge, never
+  silently restored.
 - `merge_json` — recursively over objects; arrays and scalars are atomic values.
   The output keeps the destination indent and trailing newline, and a `__proto__`
   key is data like any other. A key changed differently on both sides cannot be

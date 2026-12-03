@@ -303,6 +303,27 @@ test("mergeToml asks a human when the parent deletes a table edited here", () =>
   assert.match(merged.text, /y = "2"/);
 });
 
+test("mergeToml keeps a quoted dotted key apart from a dotted path", () => {
+  const ancestor = '"a.b" = "literal"\na.b = "old"\nkeep = "0"\n';
+  const merged = mergeToml(ancestor, ancestor.replace('keep = "0"', 'keep = "1"'), ancestor.replace('a.b = "old"', 'a.b = "new"'));
+  assert.equal(merged.conflict, false);
+  assert.equal(merged.text, '"a.b" = "literal"\na.b = "new"\nkeep = "1"\n');
+});
+
+test("mergeToml leaves a reshaped array of tables to the line merge", () => {
+  const ancestor = '[[bin]]\nname = "a"\npath = "a"\n';
+  // The parent inserts an element before `a`: position 0 now names `b`.
+  assert.equal(mergeToml(ancestor, '[[bin]]\nname = "a"\npath = "a"\ndebug = true\n',
+    '[[bin]]\nname = "b"\npath = "b"\n\n[[bin]]\nname = "a"\npath = "a"\n'), null);
+  // The parent adds a subtable to `a`, which only its place in the file ties to `a`.
+  const two = '[[bin]]\nname = "a"\n\n[[bin]]\nname = "b"\n';
+  assert.equal(mergeToml(two, two.replace('name = "a"', 'name = "a"\nlocal = true'),
+    two.replace('name = "a"\n', 'name = "a"\n\n[bin.options]\nfast = true\n')), null);
+  // Same elements on every side: keys still merge.
+  const same = mergeToml(two, two.replace('name = "a"', 'name = "a"\nlocal = true'), two.replace('name = "b"', 'name = "c"'));
+  assert.equal(same.text, '[[bin]]\nname = "a"\nlocal = true\n\n[[bin]]\nname = "c"\n');
+});
+
 test("mergeToml never emits a key twice", () => {
   const ancestor = '[versions]\nkotlin = "1"\nshadow = "1"\n';
   const dest = '[versions]\nkotlin = "1"\npaper = "1"\nshadow = "1"\n';

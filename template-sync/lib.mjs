@@ -390,7 +390,8 @@ function normalizeTomlKeyPath(raw) {
     } else current += char;
   }
   parts.push(current.trim());
-  return parts.join(".");
+  // Joined with a character no key holds, so `"a.b"` (one key) stays apart from `a.b` (two).
+  return parts.join("\u0000");
 }
 
 /** Net `[`/`{` openings of one line, ignoring quoted text and comments. */
@@ -503,6 +504,12 @@ export function mergeToml(ancestorText, destText, incomingText) {
   const dest = parseTomlDocument(destText);
   const incoming = parseTomlDocument(incomingText);
   if (ancestor.fallback || dest.fallback || incoming.fallback) return null;
+  // Array-of-tables elements are matched by position. Once either side adds, removes or
+  // moves a table, a position can name another element, so leave the file to the line merge.
+  const layout = (document) => document.sections.map((section) => section.id).join("\n");
+  const hasArrayTables = [ancestor, dest, incoming].some((document) =>
+    document.sections.some((section) => section.id.startsWith("[[")));
+  if (hasArrayTables && (layout(dest) !== layout(ancestor) || layout(incoming) !== layout(ancestor))) return null;
 
   const ancestorKeys = tomlKeyMap(ancestor);
   const destKeys = tomlKeyMap(dest);
