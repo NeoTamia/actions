@@ -196,7 +196,7 @@ export function syncPullRequestGuard({ destRepo, token, branch = SYNC_BRANCH, ap
   if (pullRequests.length === 0) return { skip: false };
   for (const pullRequest of pullRequests) {
     const url = pullRequest.url || `${destRepo} pull request #${pullRequest.number}`;
-    const commits = api(["api", `repos/${destRepo}/pulls/${pullRequest.number}/commits`], token, { check: false });
+    const commits = api(["api", `repos/${destRepo}/pulls/${pullRequest.number}/commits?per_page=100`], token, { check: false });
     if (!Array.isArray(commits)) {
       return {
         skip: true,

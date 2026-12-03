@@ -468,11 +468,15 @@ function fakeGh(t, { commits = [], pullRequest = true } = {}) {
   const calls = join(dir, "calls");
   const file = join(dir, "gh");
   const pullRequests = pullRequest ? [{ number: 29, url: "https://github.com/Acme/app/pull/29" }] : [];
+  // `cat`, not `echo`: dash's echo turns a `\n` escape into a raw newline, which is
+  // invalid inside a JSON string.
+  writeFileSync(join(dir, "pulls.json"), JSON.stringify(pullRequests));
+  writeFileSync(join(dir, "commits.json"), JSON.stringify(commits));
   writeFileSync(file, `#!/bin/sh
 echo "$@" >> "${calls}"
 case "$1 $2" in
-  "pr list") echo '${JSON.stringify(pullRequests)}' ;;
-  "api repos/Acme/app/pulls/29/commits") echo '${JSON.stringify(commits)}' ;;
+  "pr list") cat "${join(dir, "pulls.json")}" ;;
+  "api repos/Acme/app/pulls/29/commits?per_page=100") cat "${join(dir, "commits.json")}" ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 `);
