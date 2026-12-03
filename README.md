@@ -296,7 +296,8 @@ Three limits worth knowing:
 - Renames are handled as a deletion plus an addition. A path the parent renames
   arrives under its new name even when the old one is excluded, and a path renamed
   *toward* an excluded name disappears from the child. A file-name pattern follows
-  the file; a full path does not.
+  the file across directory moves while its name still matches; a full path does
+  not, and a rename to a name the pattern does not match is imported.
 - Dropping an exclusion later re-imports nothing by itself. The file was never
   added, so it comes back at the parent's next change to it, and with no local copy
   to merge against it arrives as a whole-file conflict in a draft PR.
