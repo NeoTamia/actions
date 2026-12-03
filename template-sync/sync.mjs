@@ -245,16 +245,23 @@ export function applyFile({
   const incoming = rewrite(raw);
   const ancestor = rewrite(baseRaw);
   const equal = (a, b) => a === null || b === null ? a === b : a.equals(b);
-  const fileMode = mode === "100755" ? 0o755 : mode === "100644" ? 0o644 : null;
-  /** Apply the parent's mode; a mode-only change is a change. */
+  const executable = mode === "100755" ? true : mode === "100644" ? false : null;
+  /**
+   * Take the parent's executable bit, the only one Git tracks, when the parent changed
+   * it or the file is new here: a bit this repository set on its own stays.
+   */
   const applyMode = () => {
-    if (fileMode === null || !existsSync(destFile)) return false;
-    if ((statSync(destFile).mode & 0o777) === fileMode) return false;
-    chmodSync(destFile, fileMode);
+    if (executable === null || !existsSync(destFile)) return false;
+    if (before !== null && mode === ancestorMode) return false;
+    const current = statSync(destFile).mode & 0o7777;
+    if (((current & 0o111) !== 0) === executable) return false;
+    chmodSync(destFile, executable ? current | 0o111 : current & ~0o111);
     return true;
   };
-  // Content and mode both unchanged upstream: there is nothing to take.
-  if (equal(ancestor, incoming) && ancestorMode === mode) return { changed: false, conflict: false };
+  if (equal(ancestor, incoming)) {
+    // Only the mode moved upstream, if anything: keep this repository's content.
+    return { changed: applyMode(), conflict: false };
+  }
   if (equal(before, incoming)) return { changed: applyMode(), conflict: false };
 
   // Writing a symlink as a regular file would replace the link with its target text.
@@ -282,7 +289,7 @@ export function applyFile({
     // Conflict markers cannot be written into a binary file: keep the destination copy
     // and report it, instead of stopping the whole sync.
     log(`::warning::Binary conflict in ${destRel}: kept this repository's version`);
-    return { changed: false, conflict: "binary" };
+    return { changed: applyMode(), conflict: "binary" };
   } else if (strategy === "merge_toml" || strategy === "merge_json") {
     const merged = (strategy === "merge_toml" ? mergeToml : mergeJson)(texts.ancestor, texts.dest, texts.incoming);
     if (merged) {

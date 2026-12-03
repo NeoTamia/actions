@@ -216,9 +216,10 @@ renames are handled as a deletion and addition.
 A file that cannot be merged as text is never a reason to stop the run:
 a binary file the destination changed is left as it is and reported in the PR
 body, and a symlink in the template is reported instead of being written as a
-regular file. Added and updated files keep the template's file mode, so an
-executable script stays executable, and a mode-only change (same content, exec
-bit dropped) is applied. A conflict a human has to look at always opens or
+regular file. An added file takes the template's executable bit, so a script
+stays executable. On an existing file the bit only moves when the template
+changed it: a bit set in this repository stays, and a mode-only change upstream
+changes the mode without touching this repository's content. A conflict a human has to look at always opens or
 updates the pull request, even when it is the only thing in the delta.
 
 The baseline is `.github/template-sync-state.json` after the first merged sync.

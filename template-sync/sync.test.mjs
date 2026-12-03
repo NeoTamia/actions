@@ -346,6 +346,37 @@ test("a mode-only change is applied", (t) => {
   assert.match(output(), /changed=true/);
 });
 
+test("a mode-only change upstream keeps this repository's content", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  f.put(f.dest, "tool.sh", "#!/bin/sh\necho local\n");
+  f.commit(f.dest);
+
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  // `tool.sh` is an overwrite file, yet only the bit moved upstream, not the content.
+  assert.equal(readFileSync(join(f.dest, "tool.sh"), "utf8"), "#!/bin/sh\necho local\n");
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o111, 0o111);
+});
+
+test("an executable bit set here survives a content update", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "run.txt", "one\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  chmodSync(join(f.dest, "run.txt"), 0o755);
+  f.commit(f.dest);
+
+  f.put(f.source, "run.txt", "two\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "run.txt"), "utf8"), "two\n");
+  assert.equal(statSync(join(f.dest, "run.txt")).mode & 0o111, 0o111);
+});
+
 test("a JSON fallback without markers is not reported as conflict markers", (t) => {
   const f = fixture(t);
   const ancestor = '{\n  "a": "1",\n  "b": "1",\n  "c": "1",\n  "d": "1"\n}\n';
