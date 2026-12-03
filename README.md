@@ -229,9 +229,83 @@ Path selection (existing configuration keys remain supported):
   These now all apply only the upstream delta with a three-way merge, including
   JSON and TOML; they no longer overwrite complete files or all shared keys.
 - `exclude` — never touch these paths (`src/**`, `README.md`, lockfiles, setup workflows).
+- `local_exclude` — never take these paths **from the parent**, whatever the
+  parent's own strategy selects. Empty by default.
 
-The PR also updates the saved SHA, even when the delta only affects excluded
-paths. A dry run applies files locally without advancing this saved SHA.
+`exclude` and `local_exclude` point in opposite directions. `exclude` is read from
+the **source** config: it decides what a template sends to the repos it generates.
+`local_exclude` is read from the **destination** config: it decides what a
+generated repo accepts from its parent. Both live in the same
+`.github/template-sync.yml`, so a nested template needs both without changing
+`exclude`'s meaning: its `exclude` still filters its own children, its
+`local_exclude` filters what it takes from its own parent.
+
+A matched path is skipped entirely: no addition, no update, no deletion and no
+merge, whatever the parent classified it as, so it never appears in the PR's
+changed files; the PR body lists it under the skipped paths instead. The file stays exactly as it is in the destination. The saved SHA still advances, so a
+locally excluded path does not come back in a later sync.
+
+`local_exclude` is pinned to one parent: `local_exclude_parent` must name it,
+otherwise the list is ignored and the job logs why.
+
+```yaml
+local_exclude_parent: NeoTamia/kotlin-template
+local_exclude:
+  - buildSrc/build.gradle.kts
+```
+
+GitHub copies `.github/template-sync.yml` into every repo generated from a
+template, so the copy keeps the list but not the parent. A plugin generated from
+plugin-template pulls plugin-template, which never matches
+`local_exclude_parent: NeoTamia/kotlin-template`, so the copied list is inert
+there. Set the field in each repo that needs it.
+
+Patterns use the same glob syntax as `exclude` and are matched against the
+**destination** path, that is after the identity substitution (`mapPath`), because
+that is the path the child repo author sees. `template.txt` in the parent is
+`app.txt` in a repo named `app`, and a pattern for one does not match the other. A
+pattern without a folder is matched against the file name at any depth, so
+`Check.kt` covers `buildSrc/src/main/kotlin/Check.kt`.
+
+Illustration of the syntax, for plugin-template pulling kotlin-template (not a
+ready configuration, see the caveats below):
+
+```yaml
+# .github/template-sync.yml of plugin-template
+local_exclude_parent: NeoTamia/kotlin-template
+local_exclude:
+  - buildSrc/build.gradle.kts                             # keep Shadow, drop the checker
+  - '*-kotlin-provided.gradle.kts'                        # plugintemplate-kotlin-provided.gradle.kts
+  - CheckNoKotlinRuntimeTask.kt
+  - KotlinRuntimeLeaks.kt
+```
+
+The first entry matters because `buildSrc/build.gradle.kts` is in kotlin-template's
+`three_way` list: without it, each sync rewrites the dependency block from the
+parent. The others are file-name patterns, so they still match after a directory move that keeps the name.
+
+Three limits worth knowing:
+
+- Excluding a file does not exclude what references it. In kotlin-template the root
+  `build.gradle.kts` registers `checkNoKotlinRuntime` against
+  `CheckNoKotlinRuntimeTask`, `*-publish.gradle.kts` depends on that task and
+  `*-kotlin-provided.gradle.kts` uses `KotlinRuntimeLeaks`; all of them are in the
+  parent's `three_way` list and keep syncing. Exclude those too, or the child build
+  fails on code it no longer has. The block above only shows the syntax; working
+  this out for plugin-template is a separate change in that repo.
+- Renames are handled as a deletion plus an addition, and each path is checked on
+  its own: an excluded old path is not deleted, an excluded new path is not added.
+  A rename away from an excluded path adds the new file next to the old one, which
+  stays. A rename onto an excluded path deletes the old file and adds nothing. When
+  both paths match, as a file-name pattern does across a directory move, the old
+  file stays where it is and the new one never arrives.
+- Dropping an exclusion later re-imports nothing by itself. The file was never
+  added, so it comes back at the parent's next change to it, and with no local copy
+  to merge against it arrives as a whole-file conflict in a draft PR.
+
+The PR also updates the saved SHA, even when the delta only affects excluded or
+locally excluded paths. A dry run applies files locally without advancing this
+saved SHA.
 
 Built-in identity tokens, derived from the GitHub owner/repo name:
 

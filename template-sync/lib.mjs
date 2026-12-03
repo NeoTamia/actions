@@ -52,6 +52,10 @@ export function defaultConfig() {
     merge_json: [],
     three_way: [...DEFAULT_THREE_WAY],
     exclude: [...DEFAULT_EXCLUDE],
+    // Destination-side opt-out. `local_exclude_parent` names the only parent these
+    // patterns apply to, because GitHub copies this file into every generated repo.
+    local_exclude: [],
+    local_exclude_parent: "",
     identity: {
       prefix: "",
       extra: {},
@@ -178,6 +182,27 @@ export function parseSimpleYaml(text) {
   return parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value) ? parsed.value : {};
 }
 
+/** A glob list: a block list, a single pattern, or nothing. Anything else is a config error. */
+function globList(field, value) {
+  if (Array.isArray(value)) return value.map((item) => String(item));
+  if (typeof value === "string") {
+    if (value === "[]") return [];
+    if (value.startsWith("[")) {
+      throw new Error(`${field}: expected a block list, got the flow sequence ${value}; use one "- pattern" line per entry`);
+    }
+    return value === "" ? [] : [value];
+  }
+  if (typeof value === "number" || typeof value === "boolean") return [String(value)];
+  throw new Error(`${field}: expected a list of glob patterns, got ${JSON.stringify(value)}`);
+}
+
+/** A single `owner/repo`; the parser returns an empty list for a key with no value. */
+function repoName(field, value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length === 0) return "";
+  throw new Error(`${field}: expected a single "owner/repo", got ${JSON.stringify(value)}`);
+}
+
 export function loadConfig(root, { readFile = readFileSync } = {}) {
   const config = defaultConfig();
   let text;
@@ -205,6 +230,10 @@ export function loadConfig(root, { readFile = readFileSync } = {}) {
       value = "";
     }
     config[field] = value;
+  }
+  if ("local_exclude" in parsed) config.local_exclude = globList("local_exclude", parsed.local_exclude);
+  if ("local_exclude_parent" in parsed) {
+    config.local_exclude_parent = repoName("local_exclude_parent", parsed.local_exclude_parent);
   }
   if (parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)) {
     if (typeof parsed.identity.prefix === "string") {
@@ -315,6 +344,29 @@ export function classifyFile(relPath, config) {
   if (config.three_way.some((pattern) => pathMatches(relPath, pattern))) return "three_way";
   if (config.overwrite.some((pattern) => pathMatches(relPath, pattern))) return "overwrite";
   return null;
+}
+
+/**
+ * Patterns the destination refuses from this parent, empty unless `local_exclude_parent`
+ * names it. GitHub copies `.github/template-sync.yml` into every repo generated from this
+ * one, so an unscoped list would block the same paths in the child's own sync, whose
+ * parent is different.
+ */
+export function localExcludePatterns(config, parentRepo) {
+  const patterns = config.local_exclude ?? [];
+  const scope = config.local_exclude_parent ?? "";
+  if (!scope || patterns.length === 0) return [];
+  return scope.toLowerCase() === String(parentRepo ?? "").toLowerCase() ? patterns : [];
+}
+
+/**
+ * A destination path matching `local_exclude` is never taken from the parent, whatever
+ * the parent strategy says: no addition, no update, no deletion, no merge. Patterns are
+ * matched on the destination path only, that is after `mapPath`, because that is the path
+ * the child repo author sees. A pattern without a folder matches the file name anywhere.
+ */
+export function isLocallyExcluded(destRelPath, patterns) {
+  return patterns.some((pattern) => pathMatches(destRelPath, pattern));
 }
 
 function splitTomlSections(text) {
