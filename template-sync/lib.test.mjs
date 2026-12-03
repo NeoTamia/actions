@@ -329,6 +329,15 @@ test("defaults are stack-agnostic; gradle files need template config", () => {
   assert.equal(classifyFile(".github/workflows/build.yml", gradle), null);
 });
 
+test("the sync state is never synced, whatever the template lists", () => {
+  const config = defaultConfig();
+  config.exclude = [];
+  config.three_way = [".github/**"];
+  config.overwrite = [".github/template-sync-state.json"];
+  assert.equal(classifyFile(".github/template-sync-state.json", config), null);
+  assert.equal(classifyFile(".github/template-sync.yml", config), null);
+});
+
 test("loadConfig reads nested identity and empty source as a string", () => {
   const dir = mkdtempSync(join(tmpdir(), "template-sync-config-"));
   try {

@@ -318,6 +318,8 @@ export function classifyFile(relPath, config) {
   if (pathMatches(relPath, ".github/workflows/**")) return null;
   // Dest config (source pointer / nested extras) is not the parent strategy file.
   if (pathMatches(relPath, CONFIG_PATH)) return null;
+  // The parent's own baseline says nothing about this repository.
+  if (pathMatches(relPath, STATE_PATH)) return null;
   if (config.exclude.some((pattern) => pathMatches(relPath, pattern))) return null;
   if ((config.merge_toml ?? []).some((pattern) => pathMatches(relPath, pattern))) return "merge_toml";
   if ((config.merge_json ?? []).some((pattern) => pathMatches(relPath, pattern))) return "merge_json";

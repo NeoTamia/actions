@@ -117,8 +117,61 @@ test("requires a verified baseline instead of guessing HEAD^", (t) => {
   f.put(f.dest, "custom.txt", "different root\n"); f.commit(f.dest);
   assert.throws(() => resolveAncestor(f.source, f.dest, "Acme/template"), /source_sha/);
   assert.equal(resolveAncestor(f.source, f.dest, "Acme/template", f.base), f.base);
-  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/other", sha: f.base }));
-  assert.throws(() => resolveAncestor(f.source, f.dest, "Acme/template"), /belongs to/);
+});
+
+test("a sync state inherited from another template is ignored, not fatal", (t) => {
+  // GitHub copies .github/template-sync-state.json into every repo generated from a
+  // template, so a plugin's state names its grandparent, not its parent.
+  const f = fixture(t);
+  const log = captureLog(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "0".repeat(40) }));
+  f.commit(f.dest);
+  assert.equal(resolveAncestor(f.source, f.dest, "Acme/template"), f.base);
+  assert.match(log(), /Ignoring sync state from Acme\/grandparent/);
+});
+
+test("an inherited state syncs the generated repo on its first run", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "f".repeat(40) }));
+  f.commit(f.dest);
+  f.put(f.source, "new.txt", "upstream\n");
+  const head = f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).template, "Acme/template");
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
+});
+
+test("an inherited state falls back to source_sha", (t) => {
+  const f = fixture(t);
+  f.git(f.dest, "checkout", "--orphan", "generated");
+  rmSync(join(f.dest, "template.txt"), { force: true });
+  f.put(f.dest, "custom.txt", "different root\n");
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "f".repeat(40) }));
+  f.commit(f.dest);
+  assert.equal(resolveAncestor(f.source, f.dest, "Acme/template", f.base), f.base);
+});
+
+test("an unusable saved baseline says to fix or delete the state file", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: "main" }));
+  f.commit(f.dest);
+  assert.throws(
+    () => resolveAncestor(f.source, f.dest, "Acme/template", f.base),
+    /template-sync-state\.json.*fix or delete/i,
+  );
+});
+
+test("the parent sync state is never copied into the destination", (t) => {
+  const f = fixture(t);
+  // No exclude list at all, so only the hard-coded paths are refused.
+  f.put(f.source, ".github/template-sync.yml", "exclude: []\nthree_way:\n  - '.github/**'\n");
+  f.put(f.source, STATE_PATH, JSON.stringify({ template: "Acme/other", sha: f.base }));
+  f.commit(f.source);
+  assert.equal(f.sync("--dry-run"), 0);
+  assert.equal(existsSync(join(f.dest, STATE_PATH)), false);
+  // The identity substitution would name it .github/app-sync-state.json on this side.
+  assert.equal(existsSync(join(f.dest, ".github/app-sync-state.json")), false);
 });
 
 test("dry run leaves sync state untouched", (t) => {

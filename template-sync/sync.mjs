@@ -75,10 +75,15 @@ function selectedSourceFiles(root, config, ancestorSha) {
 
 export function resolveAncestor(sourceRoot, destRoot, templateRepo, explicitBase) {
   const state = loadState(destRoot);
-  if (state.template && state.template !== templateRepo) {
-    throw new Error(`Sync state belongs to ${state.template}, not ${templateRepo}`);
+  const savedTemplate = typeof state.template === "string" ? state.template : "";
+  // GitHub copies the state file into every repository generated from a template, so a
+  // generated repo starts with the state of its grandparent. Ignore it and fall back to
+  // the tree match / source_sha detection instead of refusing to sync.
+  const inherited = savedTemplate !== "" && savedTemplate.toLowerCase() !== String(templateRepo).toLowerCase();
+  if (inherited) {
+    console.log(`Ignoring sync state from ${savedTemplate}: this repository pulls ${templateRepo}, so that baseline is not ours`);
   }
-  let sha = state.sha || explicitBase;
+  let sha = (inherited ? "" : state.sha) || explicitBase;
   if (!sha) {
     // GitHub generates a new root commit but preserves the template tree.
     const roots = run(["git", "rev-list", "--max-parents=0", "HEAD"], { cwd: destRoot }).stdout.trim().split("\n");
@@ -87,6 +92,12 @@ export function resolveAncestor(sourceRoot, destRoot, templateRepo, explicitBase
     sha = history.map((line) => line.split(" ")).find(([, tree]) => trees.has(tree))?.[0];
   }
   if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !gitRevParse(sourceRoot, `${sha}^{commit}`)) {
+    if (!inherited && state.sha) {
+      throw new Error(
+        `Sync state ${STATE_PATH} does not name a commit of ${templateRepo} (${state.sha}). ` +
+        "Fix or delete that file: source_sha is ignored while the state exists.",
+      );
+    }
     throw new Error("Cannot establish the template baseline. Check the saved sync state or set source_sha in the destination .github/template-sync.yml when no sync state exists.");
   }
   const isAncestor = (base, head) => run(["git", "merge-base", "--is-ancestor", base, head], {
