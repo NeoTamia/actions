@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -24,7 +24,7 @@ function fixture(t) {
     git(cwd, "config", "user.name", "Test");
     git(cwd, "config", "user.email", "test@example.com");
   }
-  const config = "three_way:\n  - '*.txt'\nmerge_json:\n  - package.json\nmerge_toml:\n  - versions.toml\noverwrite:\n  - '*.bin'\n";
+  const config = "three_way:\n  - '*.txt'\n  - 'binary/**'\nmerge_json:\n  - package.json\nmerge_toml:\n  - versions.toml\noverwrite:\n  - '*.bin'\n  - '*.sh'\n  - '*.cfg'\n";
   for (const cwd of [source, dest]) {
     put(cwd, ".github/template-sync.yml", config);
     put(cwd, "template.txt", "first\n\nsecond\n\nthird\n");
@@ -199,6 +199,172 @@ test("JSON and TOML only apply changed upstream lines, preserving local keys", (
   assert.deepEqual(JSON.parse(readFileSync(join(f.dest, "package.json"))), { version: "2", name: "app", private: true, custom: true });
   assert.match(readFileSync(join(f.dest, "versions.toml"), "utf8"), /a = "2"/);
   assert.match(readFileSync(join(f.dest, "versions.toml"), "utf8"), /local = "custom"/);
+});
+
+test("merge_toml keeps adjacent keys bumped on each side", (t) => {
+  const f = fixture(t);
+  const baseline = '[versions]\nkotlin = "1"\nshadow = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", baseline);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "2"\nshadow = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "1"\nshadow = "2"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "versions.toml"), "utf8"), '[versions]\nkotlin = "2"\nshadow = "2"\n');
+  assert.doesNotMatch(output(), /conflict/i);
+});
+
+test("merge_toml never writes the same key twice", (t) => {
+  const f = fixture(t);
+  const ancestor = '[versions]\nkotlin = "1"\nshadow = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "1"\npaper = "1"\nshadow = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "1"\nshadow = "1"\npaper = "2"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  const text = readFileSync(join(f.dest, "versions.toml"), "utf8");
+  assert.match(text, /<<<<<<< dest/);
+  // One copy per side of the markers, not three: a duplicate key is invalid TOML.
+  assert.equal(text.match(/^paper = /gm).length, 2);
+  assert.match(output(), /3-way merge conflicts/);
+});
+
+test("merge_json merges both sides' keys without a line conflict", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "deps": {\n    "a": "1",\n    "b": "1"\n  }\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "deps": {\n    "a": "2",\n    "b": "1"\n  }\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "deps": {\n    "a": "1",\n    "b": "2"\n  }\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.dest, "package.json"), "utf8")), { deps: { a: "2", b: "2" } });
+  assert.doesNotMatch(output(), /conflict/i);
+});
+
+test("merge_json falls back to the line merge and reports a conflicting key", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "a": "1"\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "a": "2"\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": "3"\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.match(readFileSync(join(f.dest, "package.json"), "utf8"), /<<<<<<< dest/);
+  assert.match(output(), /3-way merge conflicts/);
+});
+
+test("overwrite takes the parent copy instead of merging", (t) => {
+  const f = fixture(t);
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "app.cfg", "parent v1\n");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "app.cfg", "local\n"); f.commit(f.dest);
+  f.put(f.source, "app.cfg", "parent v2\n"); f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "app.cfg"), "utf8"), "parent v2\n");
+});
+
+test("a diverged binary file keeps the destination copy and does not stop the sync", (t) => {
+  const f = fixture(t);
+  const blob = (text) => Buffer.concat([Buffer.from(`${text}\n`), Buffer.from([0, 1, 2])]);
+  const putBin = (cwd, text) => {
+    mkdirSync(join(cwd, "binary"), { recursive: true });
+    writeFileSync(join(cwd, "binary/blob.dat"), blob(text));
+  };
+  for (const cwd of [f.source, f.dest]) putBin(cwd, "v1");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  putBin(f.dest, "local"); f.commit(f.dest);
+  putBin(f.source, "v2");
+  f.put(f.source, "new.txt", "upstream\n");
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  const log = captureLog(t);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "binary/blob.dat")).equals(blob("local")), true);
+  // The rest of the delta still lands.
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+  assert.match(log(), /binary conflict in binary\/blob\.dat/i);
+  assert.match(output(), /blob\.dat/);
+});
+
+test("an added script keeps its executable bit", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o755);
+});
+
+test("a binary conflict alone still opens a pull request", (t) => {
+  const f = fixture(t);
+  const blob = (text) => Buffer.concat([Buffer.from(`${text}\n`), Buffer.from([0, 1, 2])]);
+  const putBin = (cwd, text) => {
+    mkdirSync(join(cwd, "binary"), { recursive: true });
+    writeFileSync(join(cwd, "binary/blob.dat"), blob(text));
+  };
+  for (const cwd of [f.source, f.dest]) putBin(cwd, "v1");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  putBin(f.dest, "local"); f.commit(f.dest);
+  putBin(f.source, "v2"); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  // Nothing else changed, but a conflict a human must look at is not "already up to date".
+  assert.match(output(), /changed=true/);
+  assert.match(output(), /blob\.dat/);
+  assert.match(output(), /draft=true/);
+});
+
+test("a mode-only change is applied", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o755);
+
+  chmodSync(join(f.source, "tool.sh"), 0o644);
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o644);
+  assert.match(output(), /changed=true/);
+});
+
+test("a JSON fallback without markers is not reported as conflict markers", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "a": "1",\n  "b": "1",\n  "c": "1",\n  "d": "1"\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "a": "1",\n  "b": "1",\n  "x": "2",\n  "c": "1",\n  "d": "1"\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": "1",\n  "b": "1",\n  "c": "1",\n  "d": "1",\n  "x": "3"\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  const text = readFileSync(join(f.dest, "package.json"), "utf8");
+  assert.doesNotMatch(text, /<<<<<<< /);
+  assert.match(output(), /line by line/i);
+  assert.doesNotMatch(output(), /resolve the conflict markers/);
+  assert.match(output(), /draft=true/);
+});
+
+test("a symlink in the parent is reported, not written as a regular file", (t) => {
+  const f = fixture(t);
+  symlinkSync("template.txt", join(f.source, "alias.txt"));
+  f.commit(f.source);
+  const log = captureLog(t);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "alias.txt")), false);
+  assert.match(log(), /symlink.*alias\.txt/i);
 });
 
 for (const scenario of [

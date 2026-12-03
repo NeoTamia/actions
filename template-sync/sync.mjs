@@ -2,11 +2,13 @@
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +24,8 @@ import {
   loadConfig,
   localExcludePatterns,
   mapPath,
+  mergeJson,
+  mergeToml,
   substitute,
   threeWayMerge,
 } from "./lib.mjs";
@@ -146,6 +150,12 @@ function appendOutput(name, value) {
   }
 }
 
+function gitMode(root, rev, relPath) {
+  const result = run(["git", "ls-tree", rev, "--", relPath], { cwd: root, check: false });
+  if (result.status !== 0) return null;
+  return /^(\d{6}) (?:blob|commit) /m.exec(result.stdout)?.[1] ?? null;
+}
+
 export function applyFile({
   sourceRoot,
   destRoot,
@@ -155,9 +165,12 @@ export function applyFile({
   destId,
   ancestorSha,
   config,
+  log = console.log,
 }) {
   const destRel = mapPath(relPath, sourceId, destId, config);
   const destFile = join(destRoot, destRel);
+  const mode = gitMode(sourceRoot, "HEAD", relPath);
+  const ancestorMode = gitMode(sourceRoot, ancestorSha, relPath);
   const raw = gitShow(sourceRoot, "HEAD", relPath);
   const baseRaw = gitShow(sourceRoot, ancestorSha, relPath);
   const before = existsSync(destFile) ? readFileSync(destFile) : null;
@@ -166,28 +179,73 @@ export function applyFile({
   const incoming = rewrite(raw);
   const ancestor = rewrite(baseRaw);
   const equal = (a, b) => a === null || b === null ? a === b : a.equals(b);
-  if (equal(ancestor, incoming) || equal(before, incoming)) return { changed: false, conflict: false };
+  const fileMode = mode === "100755" ? 0o755 : mode === "100644" ? 0o644 : null;
+  /** Apply the parent's mode; a mode-only change is a change. */
+  const applyMode = () => {
+    if (fileMode === null || !existsSync(destFile)) return false;
+    if ((statSync(destFile).mode & 0o777) === fileMode) return false;
+    chmodSync(destFile, fileMode);
+    return true;
+  };
+  // Content and mode both unchanged upstream: there is nothing to take.
+  if (equal(ancestor, incoming) && ancestorMode === mode) return { changed: false, conflict: false };
+  if (equal(before, incoming)) return { changed: applyMode(), conflict: false };
+
+  // Writing a symlink as a regular file would replace the link with its target text.
+  if (mode === "120000") {
+    log(`::warning::Not syncing the symlink ${destRel}: the engine does not create symlinks`);
+    return { changed: false, conflict: false, symlink: true };
+  }
+
+  const texts = {
+    ancestor: ancestor?.toString("utf8") ?? "",
+    dest: before?.toString("utf8") ?? "",
+    incoming: incoming?.toString("utf8") ?? "",
+  };
+  const binary = [before, ancestor, incoming].some((data) => data && isBinary(data));
+  const lineMerge = () => threeWayMerge(texts.ancestor, texts.dest, texts.incoming);
 
   let output;
   let conflict = false;
-  if (equal(before, ancestor)) {
+  if (strategy === "overwrite") {
+    // The destination takes the parent's file as it is, divergences included.
     output = incoming;
-  } else {
-    if ([before, ancestor, incoming].some((data) => data && isBinary(data))) {
-      throw new Error(`Binary conflict in ${destRel}; resolve the template change manually`);
+  } else if (equal(before, ancestor)) {
+    output = incoming;
+  } else if (binary) {
+    // Conflict markers cannot be written into a binary file: keep the destination copy
+    // and report it, instead of stopping the whole sync.
+    log(`::warning::Binary conflict in ${destRel}: kept this repository's version`);
+    return { changed: false, conflict: "binary" };
+  } else if (strategy === "merge_toml" || strategy === "merge_json") {
+    const merged = (strategy === "merge_toml" ? mergeToml : mergeJson)(texts.ancestor, texts.dest, texts.incoming);
+    if (merged) {
+      output = Buffer.from(merged.text);
+      conflict = merged.conflict ? "markers" : false;
+    } else {
+      const fallback = lineMerge();
+      output = Buffer.from(fallback.text);
+      // No markers is not the same as nothing to review: the line merge decided.
+      conflict = fallback.conflict ? "markers" : "line";
+      log(`::notice::${strategy} could not merge ${destRel} by key; used the line merge`);
     }
-    const merged = threeWayMerge(ancestor?.toString("utf8") ?? "", before?.toString("utf8") ?? "", incoming?.toString("utf8") ?? "");
+  } else {
+    const merged = lineMerge();
     output = Buffer.from(merged.text);
-    conflict = merged.conflict;
+    conflict = merged.conflict ? "markers" : false;
     // Keep a local deletion when the merge produces no content.
     if (!conflict && before === null && output.length === 0) output = null;
   }
 
-  if (equal(before, output)) return { changed: false, conflict };
+  if (equal(before, output)) {
+    // Same content, different mode: a script the parent made executable still changes.
+    return { changed: applyMode(), conflict };
+  }
   if (output === null) rmSync(destFile, { force: true });
   else {
     mkdirSync(dirname(destFile), { recursive: true });
     writeFileSync(destFile, output);
+    applyMode();
   }
   return { changed: true, conflict };
 }
@@ -303,6 +361,9 @@ export function main(argv = process.argv.slice(2)) {
 
     const changedFiles = [];
     const conflicts = [];
+    const lineConflicts = [];
+    const binaryConflicts = [];
+    const symlinks = [];
     const localExcluded = [];
     for (const { relPath, strategy } of files) {
       const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
@@ -311,7 +372,7 @@ export function main(argv = process.argv.slice(2)) {
         console.log(`locally excluded: ${destRel}`);
         continue;
       }
-      const { changed, conflict } = applyFile({
+      const { changed, conflict, symlink } = applyFile({
         sourceRoot,
         destRoot,
         relPath,
@@ -322,12 +383,17 @@ export function main(argv = process.argv.slice(2)) {
         config: sourceConfig,
       });
       if (changed) changedFiles.push(destRel);
-      if (conflict) conflicts.push(destRel);
+      if (conflict === "markers") conflicts.push(destRel);
+      else if (conflict === "line") lineConflicts.push(destRel);
+      else if (conflict === "binary") binaryConflicts.push(destRel);
+      if (symlink) symlinks.push(destRel);
     }
 
     const stateChanged = loadState(destRoot).sha !== headSha;
     if (!values["dry-run"]) writeState(destRoot, parent.repo, headSha);
-    const changed = changedFiles.length > 0 || stateChanged;
+    const changed = changedFiles.length > 0
+      || conflicts.length + lineConflicts.length + binaryConflicts.length > 0
+      || stateChanged;
 
     if (!changed) {
       console.log("Already up to date");
@@ -340,6 +406,18 @@ export function main(argv = process.argv.slice(2)) {
     if (conflicts.length > 0) {
       console.log("Conflicts:");
       for (const path of conflicts) console.log(`  - ${path}`);
+    }
+    if (lineConflicts.length > 0) {
+      console.log("Merged line by line, check by hand:");
+      for (const path of lineConflicts) console.log(`  - ${path}`);
+    }
+    if (binaryConflicts.length > 0) {
+      console.log("Binary conflicts (kept this repository version):");
+      for (const path of binaryConflicts) console.log(`  - ${path}`);
+    }
+    if (symlinks.length > 0) {
+      console.log("Symlinks not synced:");
+      for (const path of symlinks) console.log(`  - ${path}`);
     }
     if (values["dry-run"]) {
       console.log("Dry run: files were applied locally but no PR will be opened");
@@ -363,11 +441,29 @@ export function main(argv = process.argv.slice(2)) {
         conflicts.map((path) => `- \`${path}\``).join("\n") +
         "\nPlease resolve the conflict markers before merging.\n";
     }
+    if (lineConflicts.length > 0) {
+      body +=
+        "\nThese files could not be merged by key, so they were merged line by line; check them by hand:\n" +
+        lineConflicts.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
+    if (binaryConflicts.length > 0) {
+      body +=
+        "\nThe template changed files that cannot be merged, so this PR keeps the version this repository has:\n" +
+        binaryConflicts.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
+    if (symlinks.length > 0) {
+      body +=
+        "\nNot synced because they are symlinks:\n" +
+        symlinks.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
     appendOutput("changed", "true");
     appendOutput("sha", headSha);
     appendOutput("title", `chore(template): sync from ${parent.repo}`);
     appendOutput("body", body);
-    appendOutput("draft", conflicts.length > 0 ? "true" : "false");
+    appendOutput("draft", conflicts.length + lineConflicts.length + binaryConflicts.length > 0 ? "true" : "false");
     return 0;
   } finally {
     if (workDir) rmSync(workDir, { recursive: true, force: true });
