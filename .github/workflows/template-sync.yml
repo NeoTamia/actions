@@ -29,6 +29,11 @@ on:
         type: string
         default: "['ubuntu-latest']"
 
+# One sync at a time per repository: two runs would race on chore/template-sync.
+concurrency:
+  group: template-sync-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   sync:
     name: Pull parent template
@@ -67,6 +72,17 @@ jobs:
           sparse-checkout: template-sync
           persist-credentials: false
 
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: .neotamia-actions/template-sync/package-lock.json
+
+      - name: Install sync engine dependencies
+        working-directory: .neotamia-actions/template-sync
+        run: npm ci --omit=dev
+
       - name: Apply parent template
         id: apply
         env:
@@ -91,6 +107,7 @@ jobs:
             --force
 
       - name: Open pull request
+        id: pr
         if: ${{ steps.apply.outputs.changed == 'true' && !inputs.dry_run }}
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
@@ -102,5 +119,24 @@ jobs:
           body: ${{ steps.apply.outputs.body }}
           labels: template-sync
           draft: ${{ inputs.draft_pr || steps.apply.outputs.draft == 'true' }}
+          # Commit as the bot, not as whoever triggered the run: the engine recognises its
+          # own commits by this author and treats anything else on the branch as human.
+          author: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          committer: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
           signoff: false
           delete-branch: false
+
+      # `draft:` above only applies when the pull request is created, so an updated one
+      # would stay ready with conflict markers in it. Only ever draft: the run never marks
+      # it ready, but a run that still finds conflicts drafts it again.
+      - name: Keep the pull request draft while it has conflicts
+        if: ${{ steps.pr.outputs.pull-request-number != '' && steps.apply.outputs.draft == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
+        run: |
+          if [ "$(gh pr view "$PR_NUMBER" --json isDraft --jq .isDraft)" = "true" ]; then
+            echo "Pull request #$PR_NUMBER is already a draft"
+            exit 0
+          fi
+          gh pr ready --undo "$PR_NUMBER"

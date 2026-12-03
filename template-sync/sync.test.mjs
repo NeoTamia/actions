@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { main, resolveAncestor, resolveParent } from "./sync.mjs";
+import { main, resolveAncestor, resolveParent, syncPullRequestGuard } from "./sync.mjs";
 import { STATE_PATH } from "./lib.mjs";
+
+// The fixtures are throwaway repositories. A variable inherited from an enclosing git
+// command (a hook, `git rebase -x`) would point their git calls at the real repository.
+for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"]) {
+  delete process.env[name];
+}
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "template-sync-test-"));
@@ -24,7 +30,7 @@ function fixture(t) {
     git(cwd, "config", "user.name", "Test");
     git(cwd, "config", "user.email", "test@example.com");
   }
-  const config = "three_way:\n  - '*.txt'\nmerge_json:\n  - package.json\nmerge_toml:\n  - versions.toml\noverwrite:\n  - '*.bin'\n";
+  const config = "three_way:\n  - '*.txt'\n  - 'binary/**'\nmerge_json:\n  - package.json\nmerge_toml:\n  - versions.toml\noverwrite:\n  - '*.bin'\n  - '*.sh'\n  - '*.cfg'\n";
   for (const cwd of [source, dest]) {
     put(cwd, ".github/template-sync.yml", config);
     put(cwd, "template.txt", "first\n\nsecond\n\nthird\n");
@@ -117,8 +123,61 @@ test("requires a verified baseline instead of guessing HEAD^", (t) => {
   f.put(f.dest, "custom.txt", "different root\n"); f.commit(f.dest);
   assert.throws(() => resolveAncestor(f.source, f.dest, "Acme/template"), /source_sha/);
   assert.equal(resolveAncestor(f.source, f.dest, "Acme/template", f.base), f.base);
-  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/other", sha: f.base }));
-  assert.throws(() => resolveAncestor(f.source, f.dest, "Acme/template"), /belongs to/);
+});
+
+test("a sync state inherited from another template is ignored, not fatal", (t) => {
+  // GitHub copies .github/template-sync-state.json into every repo generated from a
+  // template, so a plugin's state names its grandparent, not its parent.
+  const f = fixture(t);
+  const log = captureLog(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "0".repeat(40) }));
+  f.commit(f.dest);
+  assert.equal(resolveAncestor(f.source, f.dest, "Acme/template"), f.base);
+  assert.match(log(), /Ignoring sync state from Acme\/grandparent/);
+});
+
+test("an inherited state syncs the generated repo on its first run", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "f".repeat(40) }));
+  f.commit(f.dest);
+  f.put(f.source, "new.txt", "upstream\n");
+  const head = f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).template, "Acme/template");
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
+});
+
+test("an inherited state falls back to source_sha", (t) => {
+  const f = fixture(t);
+  f.git(f.dest, "checkout", "--orphan", "generated");
+  rmSync(join(f.dest, "template.txt"), { force: true });
+  f.put(f.dest, "custom.txt", "different root\n");
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/grandparent", sha: "f".repeat(40) }));
+  f.commit(f.dest);
+  assert.equal(resolveAncestor(f.source, f.dest, "Acme/template", f.base), f.base);
+});
+
+test("an unusable saved baseline says to fix or delete the state file", (t) => {
+  const f = fixture(t);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: "main" }));
+  f.commit(f.dest);
+  assert.throws(
+    () => resolveAncestor(f.source, f.dest, "Acme/template", f.base),
+    /template-sync-state\.json.*fix or delete/i,
+  );
+});
+
+test("the parent sync state is never copied into the destination", (t) => {
+  const f = fixture(t);
+  // No exclude list at all, so only the hard-coded paths are refused.
+  f.put(f.source, ".github/template-sync.yml", "exclude: []\nthree_way:\n  - '.github/**'\n");
+  f.put(f.source, STATE_PATH, JSON.stringify({ template: "Acme/other", sha: f.base }));
+  f.commit(f.source);
+  assert.equal(f.sync("--dry-run"), 0);
+  assert.equal(existsSync(join(f.dest, STATE_PATH)), false);
+  // The identity substitution would name it .github/app-sync-state.json on this side.
+  assert.equal(existsSync(join(f.dest, ".github/app-sync-state.json")), false);
 });
 
 test("dry run leaves sync state untouched", (t) => {
@@ -146,6 +205,224 @@ test("JSON and TOML only apply changed upstream lines, preserving local keys", (
   assert.deepEqual(JSON.parse(readFileSync(join(f.dest, "package.json"))), { version: "2", name: "app", private: true, custom: true });
   assert.match(readFileSync(join(f.dest, "versions.toml"), "utf8"), /a = "2"/);
   assert.match(readFileSync(join(f.dest, "versions.toml"), "utf8"), /local = "custom"/);
+});
+
+test("a structured file deleted here and changed upstream is a conflict, not a silent restore", (t) => {
+  const f = fixture(t);
+  for (const cwd of [f.source, f.dest]) {
+    f.put(cwd, "package.json", '{\n  "a": 1\n}\n');
+    f.put(cwd, "versions.toml", '[versions]\na = "1"\n');
+  }
+  const baseline = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
+  rmSync(join(f.dest, "package.json")); rmSync(join(f.dest, "versions.toml"));
+  f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": 2\n}\n');
+  f.put(f.source, "versions.toml", '[versions]\na = "2"\n');
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.match(output(), /draft=true/);
+  for (const file of ["package.json", "versions.toml"]) {
+    assert.match(readFileSync(join(f.dest, file), "utf8"), /^<<<<<<< /m);
+  }
+});
+
+test("merge_toml keeps adjacent keys bumped on each side", (t) => {
+  const f = fixture(t);
+  const baseline = '[versions]\nkotlin = "1"\nshadow = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", baseline);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "2"\nshadow = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "1"\nshadow = "2"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "versions.toml"), "utf8"), '[versions]\nkotlin = "2"\nshadow = "2"\n');
+  assert.doesNotMatch(output(), /conflict/i);
+});
+
+test("merge_toml never writes the same key twice", (t) => {
+  const f = fixture(t);
+  const ancestor = '[versions]\nkotlin = "1"\nshadow = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "1"\npaper = "1"\nshadow = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "1"\nshadow = "1"\npaper = "2"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  const text = readFileSync(join(f.dest, "versions.toml"), "utf8");
+  assert.match(text, /<<<<<<< dest/);
+  // One copy per side of the markers, not three: a duplicate key is invalid TOML.
+  assert.equal(text.match(/^paper = /gm).length, 2);
+  assert.match(output(), /3-way merge conflicts/);
+});
+
+test("merge_json merges both sides' keys without a line conflict", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "deps": {\n    "a": "1",\n    "b": "1"\n  }\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "deps": {\n    "a": "2",\n    "b": "1"\n  }\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "deps": {\n    "a": "1",\n    "b": "2"\n  }\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.dest, "package.json"), "utf8")), { deps: { a: "2", b: "2" } });
+  assert.doesNotMatch(output(), /conflict/i);
+});
+
+test("merge_json falls back to the line merge and reports a conflicting key", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "a": "1"\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "a": "2"\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": "3"\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.match(readFileSync(join(f.dest, "package.json"), "utf8"), /<<<<<<< dest/);
+  assert.match(output(), /3-way merge conflicts/);
+});
+
+test("overwrite takes the parent copy instead of merging", (t) => {
+  const f = fixture(t);
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "app.cfg", "parent v1\n");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "app.cfg", "local\n"); f.commit(f.dest);
+  f.put(f.source, "app.cfg", "parent v2\n"); f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "app.cfg"), "utf8"), "parent v2\n");
+});
+
+test("a diverged binary file keeps the destination copy and does not stop the sync", (t) => {
+  const f = fixture(t);
+  const blob = (text) => Buffer.concat([Buffer.from(`${text}\n`), Buffer.from([0, 1, 2])]);
+  const putBin = (cwd, text) => {
+    mkdirSync(join(cwd, "binary"), { recursive: true });
+    writeFileSync(join(cwd, "binary/blob.dat"), blob(text));
+  };
+  for (const cwd of [f.source, f.dest]) putBin(cwd, "v1");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  putBin(f.dest, "local"); f.commit(f.dest);
+  putBin(f.source, "v2");
+  f.put(f.source, "new.txt", "upstream\n");
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  const log = captureLog(t);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "binary/blob.dat")).equals(blob("local")), true);
+  // The rest of the delta still lands.
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+  assert.match(log(), /binary conflict in binary\/blob\.dat/i);
+  assert.match(output(), /blob\.dat/);
+});
+
+test("an added script keeps its executable bit", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o755);
+});
+
+test("a binary conflict alone still opens a pull request", (t) => {
+  const f = fixture(t);
+  const blob = (text) => Buffer.concat([Buffer.from(`${text}\n`), Buffer.from([0, 1, 2])]);
+  const putBin = (cwd, text) => {
+    mkdirSync(join(cwd, "binary"), { recursive: true });
+    writeFileSync(join(cwd, "binary/blob.dat"), blob(text));
+  };
+  for (const cwd of [f.source, f.dest]) putBin(cwd, "v1");
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  putBin(f.dest, "local"); f.commit(f.dest);
+  putBin(f.source, "v2"); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  // Nothing else changed, but a conflict a human must look at is not "already up to date".
+  assert.match(output(), /changed=true/);
+  assert.match(output(), /blob\.dat/);
+  assert.match(output(), /draft=true/);
+});
+
+test("a mode-only change is applied", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o755);
+
+  chmodSync(join(f.source, "tool.sh"), 0o644);
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o777, 0o644);
+  assert.match(output(), /changed=true/);
+});
+
+test("a mode-only change upstream keeps this repository's content", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "tool.sh", "#!/bin/sh\necho hi\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  f.put(f.dest, "tool.sh", "#!/bin/sh\necho local\n");
+  f.commit(f.dest);
+
+  chmodSync(join(f.source, "tool.sh"), 0o755);
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  // `tool.sh` is an overwrite file, yet only the bit moved upstream, not the content.
+  assert.equal(readFileSync(join(f.dest, "tool.sh"), "utf8"), "#!/bin/sh\necho local\n");
+  assert.equal(statSync(join(f.dest, "tool.sh")).mode & 0o111, 0o111);
+});
+
+test("an executable bit set here survives a content update", (t) => {
+  const f = fixture(t);
+  f.put(f.source, "run.txt", "one\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  chmodSync(join(f.dest, "run.txt"), 0o755);
+  f.commit(f.dest);
+
+  f.put(f.source, "run.txt", "two\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "run.txt"), "utf8"), "two\n");
+  assert.equal(statSync(join(f.dest, "run.txt")).mode & 0o111, 0o111);
+});
+
+test("a JSON fallback without markers is not reported as conflict markers", (t) => {
+  const f = fixture(t);
+  const ancestor = '{\n  "a": "1",\n  "b": "1",\n  "c": "1",\n  "d": "1"\n}\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "package.json", ancestor);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  f.put(f.dest, "package.json", '{\n  "a": "1",\n  "b": "1",\n  "x": "2",\n  "c": "1",\n  "d": "1"\n}\n'); f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": "1",\n  "b": "1",\n  "c": "1",\n  "d": "1",\n  "x": "3"\n}\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  const text = readFileSync(join(f.dest, "package.json"), "utf8");
+  assert.doesNotMatch(text, /<<<<<<< /);
+  assert.match(output(), /line by line/i);
+  assert.doesNotMatch(output(), /resolve the conflict markers/);
+  assert.match(output(), /draft=true/);
+});
+
+test("a symlink in the parent is reported, not written as a regular file", (t) => {
+  const f = fixture(t);
+  symlinkSync("template.txt", join(f.source, "alias.txt"));
+  f.commit(f.source);
+  const log = captureLog(t);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "alias.txt")), false);
+  assert.match(log(), /symlink.*alias\.txt/i);
 });
 
 for (const scenario of [
@@ -213,12 +490,207 @@ test("local_exclude keeps new parent files out of the child for good", (t) => {
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
   assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
   assert.match(log(), /locally excluded: protected\.txt/);
-  assert.match(output(), /Updated files:\n- \(state only\)/);
-  assert.match(output(), /`local_exclude`[\s\S]*`protected\.txt`/);
+  // Nothing but the saved SHA moved, so there is no pull request to open.
+  assert.match(output(), /changed=false/);
+  assert.doesNotMatch(output(), /Updated files/);
+  assert.match(log(), /no pull request/i);
   f.commit(f.dest);
   assert.equal(f.sync(), 0);
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
   assert.equal(f.git(f.dest, "status", "--porcelain"), "");
+});
+
+test("a state-only delta never opens a pull request", (t) => {
+  const f = fixture(t);
+  const output = captureOutput(t, f.root);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "app.txt")); f.commit(f.dest);
+  f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n");
+  const head = f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "app.txt")), false);
+  assert.match(output(), /changed=false/);
+  assert.doesNotMatch(output(), /^title=/m);
+  // The state still advances, so the same delta is not recomputed forever.
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
+});
+
+/** A fake `gh` on PATH, so the guard is exercised through the real `ghJson`. */
+function fakeGh(t, { commits = [], pullRequest = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
+  const calls = join(dir, "calls");
+  const file = join(dir, "gh");
+  const pullRequests = pullRequest ? [{ number: 29, url: "https://github.com/Acme/app/pull/29" }] : [];
+  // `cat`, not `echo`: dash's echo turns a `\n` escape into a raw newline, which is
+  // invalid inside a JSON string.
+  writeFileSync(join(dir, "pulls.json"), JSON.stringify(pullRequests));
+  writeFileSync(join(dir, "commits.json"), JSON.stringify(commits));
+  writeFileSync(file, `#!/bin/sh
+echo "$@" >> "${calls}"
+case "$1 $2" in
+  "pr list") cat "${join(dir, "pulls.json")}" ;;
+  "api repos/Acme/app/pulls/29/commits?per_page=100") cat "${join(dir, "commits.json")}" ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return () => (existsSync(calls) ? readFileSync(calls, "utf8") : "");
+}
+
+const BOT_AUTHOR = {
+  name: "github-actions[bot]",
+  email: "41898282+github-actions[bot]@users.noreply.github.com",
+};
+const HUMAN_AUTHOR = {
+  name: "alwyn974",
+  email: "47529956+alwyn974@users.noreply.github.com",
+};
+const commitBy = (author, message = "chore(template): sync from Acme/template") => ({
+  sha: "0".repeat(40),
+  commit: { author, message },
+});
+
+/** Capture the job summary the engine writes for a blocked sync. */
+function captureSummary(t, root) {
+  const file = join(root, "job-summary.md");
+  const previous = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = file;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = previous;
+  });
+  return () => (existsSync(file) ? readFileSync(file, "utf8") : "");
+}
+
+test("the guard reads an open sync pull request through the real gh", (t) => {
+  const calls = fakeGh(t, { commits: [commitBy(BOT_AUTHOR)] });
+  assert.deepEqual(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }), { skip: false });
+  assert.doesNotMatch(calls(), /api user/);
+});
+
+test("a human-authored commit on the open sync pull request blocks the sync", (t) => {
+  fakeGh(t, { commits: [commitBy(BOT_AUTHOR), commitBy(HUMAN_AUTHOR)] });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /pull\/29/);
+});
+
+test("a co-authored-by trailer does not make a bot commit human", (t) => {
+  fakeGh(t, {
+    commits: [commitBy(BOT_AUTHOR, "chore(template): sync from Acme/template\n\nCo-authored-by: alwyn974 <47529956+alwyn974@users.noreply.github.com>\n")],
+  });
+  assert.deepEqual(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }), { skip: false });
+});
+
+test("a full page of bot commits blocks the sync: the next page is unread", (t) => {
+  fakeGh(t, { commits: Array.from({ length: 100 }, () => commitBy(BOT_AUTHOR)) });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /100 commits/);
+});
+
+test("GITHUB_ACTOR never decides whose commit it is", (t) => {
+  process.env.GITHUB_ACTOR = "alwyn974";
+  t.after(() => delete process.env.GITHUB_ACTOR);
+  fakeGh(t, { commits: [commitBy(HUMAN_AUTHOR)] });
+  assert.equal(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }).skip, true);
+});
+
+test("the guard skips a pull request it cannot read", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-broken-"));
+  const file = join(dir, "gh");
+  writeFileSync(file, `#!/bin/sh
+case "$1 $2" in
+  "pr list") echo '[{"number":29,"url":"https://github.com/Acme/app/pull/29"}]' ;;
+  *) echo "HTTP 502" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /could not read|pull\/29/i);
+});
+
+test("the guard skips when it cannot list the open pull requests", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-list-broken-"));
+  const file = join(dir, "gh");
+  writeFileSync(file, `#!/bin/sh
+echo "HTTP 502" >&2; exit 1
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /could not list/i);
+});
+
+test("a blocked sync warns, writes the job summary and changes nothing", (t) => {
+  const f = fixture(t);
+  fakeGh(t, { commits: [commitBy(HUMAN_AUTHOR)] });
+  const log = captureLog(t);
+  const summary = captureSummary(t, f.root);
+  const output = captureOutput(t, f.root);
+  f.put(f.source, "new.txt", "upstream\n"); f.commit(f.source);
+  assert.equal(main(["--source", f.source, "--dest", f.dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", "--token", "t"]), 0);
+  assert.equal(existsSync(join(f.dest, "new.txt")), false);
+  assert.match(log(), /::warning::.*pull\/29/);
+  assert.match(summary(), /pull\/29/);
+  assert.match(output(), /changed=false/);
+});
+
+test("an open sync pull request with only bot commits lets the sync run", (t) => {
+  const f = fixture(t);
+  fakeGh(t, { commits: [commitBy(BOT_AUTHOR)] });
+  f.put(f.source, "new.txt", "upstream\n"); f.commit(f.source);
+  assert.equal(main(["--source", f.source, "--dest", f.dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", "--token", "t"]), 0);
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+});
+
+test("a bump the child already has advances the state instead of a later false conflict", (t) => {
+  const f = fixture(t);
+  const baseline = '[versions]\nkotlin = "1"\npaper = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", baseline);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  // Both sides' Renovate bump kotlin to 2: the child reaches the value first.
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "2"\npaper = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "2"\npaper = "1"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  // Nothing to write, but the saved SHA must advance: otherwise the next delta
+  // starts from kotlin 1 and turns the parent's 3 into a conflict.
+  assert.match(output(), /changed=true/);
+  assert.match(output(), /saved sync state|state/i);
+  f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "3"\npaper = "1"\n'); f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "versions.toml"), "utf8"), '[versions]\nkotlin = "3"\npaper = "1"\n');
+});
+
+test("a delta that only touches unselected paths still opens no pull request", (t) => {
+  const f = fixture(t);
+  const output = captureOutput(t, f.root);
+  // `.github/workflows/**` is hard-excluded, so this delta selects nothing.
+  f.put(f.source, ".github/workflows/build.yml", "name: build\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.match(output(), /changed=false/);
 });
 
 test("local_exclude keeps a three-way file the parent rewrote", (t) => {

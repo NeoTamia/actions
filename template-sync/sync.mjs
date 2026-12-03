@@ -2,11 +2,13 @@
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +24,8 @@ import {
   loadConfig,
   localExcludePatterns,
   mapPath,
+  mergeJson,
+  mergeToml,
   substitute,
   threeWayMerge,
 } from "./lib.mjs";
@@ -75,10 +79,15 @@ function selectedSourceFiles(root, config, ancestorSha) {
 
 export function resolveAncestor(sourceRoot, destRoot, templateRepo, explicitBase) {
   const state = loadState(destRoot);
-  if (state.template && state.template !== templateRepo) {
-    throw new Error(`Sync state belongs to ${state.template}, not ${templateRepo}`);
+  const savedTemplate = typeof state.template === "string" ? state.template : "";
+  // GitHub copies the state file into every repository generated from a template, so a
+  // generated repo starts with the state of its grandparent. Ignore it and fall back to
+  // the tree match / source_sha detection instead of refusing to sync.
+  const inherited = savedTemplate !== "" && savedTemplate.toLowerCase() !== String(templateRepo).toLowerCase();
+  if (inherited) {
+    console.log(`Ignoring sync state from ${savedTemplate}: this repository pulls ${templateRepo}, so that baseline is not ours`);
   }
-  let sha = state.sha || explicitBase;
+  let sha = (inherited ? "" : state.sha) || explicitBase;
   if (!sha) {
     // GitHub generates a new root commit but preserves the template tree.
     const roots = run(["git", "rev-list", "--max-parents=0", "HEAD"], { cwd: destRoot }).stdout.trim().split("\n");
@@ -87,6 +96,12 @@ export function resolveAncestor(sourceRoot, destRoot, templateRepo, explicitBase
     sha = history.map((line) => line.split(" ")).find(([, tree]) => trees.has(tree))?.[0];
   }
   if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !gitRevParse(sourceRoot, `${sha}^{commit}`)) {
+    if (!inherited && state.sha) {
+      throw new Error(
+        `Sync state ${STATE_PATH} does not name a commit of ${templateRepo} (${state.sha}). ` +
+        "Fix or delete that file: source_sha is ignored while the state exists.",
+      );
+    }
     throw new Error("Cannot establish the template baseline. Check the saved sync state or set source_sha in the destination .github/template-sync.yml when no sync state exists.");
   }
   const isAncestor = (base, head) => run(["git", "merge-base", "--is-ancestor", base, head], {
@@ -135,6 +150,85 @@ function appendOutput(name, value) {
   }
 }
 
+/** A blocked sync must be visible in the run summary, not only in the log. */
+function appendSummary(text) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  appendFileSync(file, `${text}\n`);
+}
+
+export const SYNC_BRANCH = "chore/template-sync";
+
+/** The identity `create-pull-request` commits with, so its commits are recognisable. */
+export const SYNC_BOT_AUTHOR = {
+  name: "github-actions[bot]",
+  email: "41898282+github-actions[bot]@users.noreply.github.com",
+};
+
+/**
+ * A commit belongs to the sync through its author alone. A `Co-authored-by` trailer is
+ * noise: a human resolving conflicts commits as themselves, whatever they credit.
+ */
+function isSyncCommit(commit) {
+  const author = commit?.commit?.author ?? {};
+  const email = String(author.email ?? "").toLowerCase();
+  const name = String(author.name ?? "").toLowerCase();
+  return email === SYNC_BOT_AUTHOR.email || name === SYNC_BOT_AUTHOR.name;
+}
+
+/**
+ * Each run force-pushes `chore/template-sync`. A commit a human added there is a
+ * conflict resolution, so an open sync pull request carrying one must stop the run
+ * instead of being overwritten.
+ */
+export function syncPullRequestGuard({ destRepo, token, branch = SYNC_BRANCH, api = ghJson }) {
+  const pullRequests = api(
+    ["pr", "list", "--repo", destRepo, "--head", branch, "--state", "open", "--json", "number,url"],
+    token,
+    { check: false },
+  );
+  if (!Array.isArray(pullRequests)) {
+    return {
+      skip: true,
+      reason: `Could not list the open pull requests of ${destRepo} on ${branch}. Check the token: this run could force-push over a resolved one.`,
+    };
+  }
+  if (pullRequests.length === 0) return { skip: false };
+  for (const pullRequest of pullRequests) {
+    const url = pullRequest.url || `${destRepo} pull request #${pullRequest.number}`;
+    const commits = api(["api", `repos/${destRepo}/pulls/${pullRequest.number}/commits?per_page=100`], token, { check: false });
+    // One page holds 100 commits: a full page may hide a human commit on the next one.
+    if (Array.isArray(commits) && commits.length >= 100) {
+      return {
+        skip: true,
+        reason: `The open pull request ${url} has 100 commits or more, too many to check them all. Close it: this run would force-push over it.`,
+      };
+    }
+    if (!Array.isArray(commits)) {
+      return {
+        skip: true,
+        reason: `Could not read the commits of the open pull request ${url}. Close it or check the token: this run would force-push over it.`,
+      };
+    }
+    const human = commits.find((commit) => !isSyncCommit(commit));
+    if (human) {
+      const author = human?.commit?.author?.name || "someone else";
+      return {
+        skip: true,
+        reason: `The open pull request ${url} on ${branch} has a commit authored by ${author}, not by the sync. ` +
+          "Review or close it first: this run would force-push over it.",
+      };
+    }
+  }
+  return { skip: false };
+}
+
+function gitMode(root, rev, relPath) {
+  const result = run(["git", "ls-tree", rev, "--", relPath], { cwd: root, check: false });
+  if (result.status !== 0) return null;
+  return /^(\d{6}) (?:blob|commit) /m.exec(result.stdout)?.[1] ?? null;
+}
+
 export function applyFile({
   sourceRoot,
   destRoot,
@@ -144,9 +238,12 @@ export function applyFile({
   destId,
   ancestorSha,
   config,
+  log = console.log,
 }) {
   const destRel = mapPath(relPath, sourceId, destId, config);
   const destFile = join(destRoot, destRel);
+  const mode = gitMode(sourceRoot, "HEAD", relPath);
+  const ancestorMode = gitMode(sourceRoot, ancestorSha, relPath);
   const raw = gitShow(sourceRoot, "HEAD", relPath);
   const baseRaw = gitShow(sourceRoot, ancestorSha, relPath);
   const before = existsSync(destFile) ? readFileSync(destFile) : null;
@@ -155,28 +252,80 @@ export function applyFile({
   const incoming = rewrite(raw);
   const ancestor = rewrite(baseRaw);
   const equal = (a, b) => a === null || b === null ? a === b : a.equals(b);
-  if (equal(ancestor, incoming) || equal(before, incoming)) return { changed: false, conflict: false };
+  const executable = mode === "100755" ? true : mode === "100644" ? false : null;
+  /**
+   * Take the parent's executable bit, the only one Git tracks, when the parent changed
+   * it or the file is new here: a bit this repository set on its own stays.
+   */
+  const applyMode = () => {
+    if (executable === null || !existsSync(destFile)) return false;
+    if (before !== null && mode === ancestorMode) return false;
+    const current = statSync(destFile).mode & 0o7777;
+    if (((current & 0o111) !== 0) === executable) return false;
+    chmodSync(destFile, executable ? current | 0o111 : current & ~0o111);
+    return true;
+  };
+  if (equal(ancestor, incoming)) {
+    // Only the mode moved upstream, if anything: keep this repository's content.
+    return { changed: applyMode(), conflict: false };
+  }
+  if (equal(before, incoming)) return { changed: applyMode(), conflict: false };
+
+  // Writing a symlink as a regular file would replace the link with its target text.
+  if (mode === "120000") {
+    log(`::warning::Not syncing the symlink ${destRel}: the engine does not create symlinks`);
+    return { changed: false, conflict: false, symlink: true };
+  }
+
+  const texts = {
+    ancestor: ancestor?.toString("utf8") ?? "",
+    dest: before?.toString("utf8") ?? "",
+    incoming: incoming?.toString("utf8") ?? "",
+  };
+  const binary = [before, ancestor, incoming].some((data) => data && isBinary(data));
+  const lineMerge = () => threeWayMerge(texts.ancestor, texts.dest, texts.incoming);
 
   let output;
   let conflict = false;
-  if (equal(before, ancestor)) {
+  if (strategy === "overwrite") {
+    // The destination takes the parent's file as it is, divergences included.
     output = incoming;
-  } else {
-    if ([before, ancestor, incoming].some((data) => data && isBinary(data))) {
-      throw new Error(`Binary conflict in ${destRel}; resolve the template change manually`);
+  } else if (equal(before, ancestor)) {
+    output = incoming;
+  } else if (binary) {
+    // Conflict markers cannot be written into a binary file: keep the destination copy
+    // and report it, instead of stopping the whole sync.
+    log(`::warning::Binary conflict in ${destRel}: kept this repository's version`);
+    return { changed: applyMode(), conflict: "binary" };
+  } else if ((strategy === "merge_toml" || strategy === "merge_json") && before !== null) {
+    const merged = (strategy === "merge_toml" ? mergeToml : mergeJson)(texts.ancestor, texts.dest, texts.incoming);
+    if (merged) {
+      output = Buffer.from(merged.text);
+      conflict = merged.conflict ? "markers" : false;
+    } else {
+      const fallback = lineMerge();
+      output = Buffer.from(fallback.text);
+      // No markers is not the same as nothing to review: the line merge decided.
+      conflict = fallback.conflict ? "markers" : "line";
+      log(`::notice::${strategy} could not merge ${destRel} by key; used the line merge`);
     }
-    const merged = threeWayMerge(ancestor?.toString("utf8") ?? "", before?.toString("utf8") ?? "", incoming?.toString("utf8") ?? "");
+  } else {
+    const merged = lineMerge();
     output = Buffer.from(merged.text);
-    conflict = merged.conflict;
+    conflict = merged.conflict ? "markers" : false;
     // Keep a local deletion when the merge produces no content.
     if (!conflict && before === null && output.length === 0) output = null;
   }
 
-  if (equal(before, output)) return { changed: false, conflict };
+  if (equal(before, output)) {
+    // Same content, different mode: a script the parent made executable still changes.
+    return { changed: applyMode(), conflict };
+  }
   if (output === null) rmSync(destFile, { force: true });
   else {
     mkdirSync(dirname(destFile), { recursive: true });
     writeFileSync(destFile, output);
+    applyMode();
   }
   return { changed: true, conflict };
 }
@@ -210,7 +359,7 @@ function cloneSource(fullName, ref, dest, token) {
   );
 }
 
-export function main(argv = process.argv.slice(2)) {
+export function main(argv = process.argv.slice(2), { api = ghJson } = {}) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -234,6 +383,19 @@ export function main(argv = process.argv.slice(2)) {
 
   const token = values.token || process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
   const localSource = values.source ? resolve(values.source) : "";
+  // A dry run never pushes, so it cannot wipe a human's commits on the sync branch.
+  const apiReady = token ? api : null;
+  if (apiReady && !values["dry-run"]) {
+    const guard = syncPullRequestGuard({ destRepo, token, api: apiReady });
+    if (guard.skip) {
+      console.log(`::warning::${guard.reason}`);
+      appendSummary(`### Template sync skipped\n\n${guard.reason}\n`);
+      appendOutput("changed", "false");
+      appendOutput("has_parent", "true");
+      return 0;
+    }
+  }
+
   let parent;
   if (localSource) {
     parent = {
@@ -245,7 +407,7 @@ export function main(argv = process.argv.slice(2)) {
       process.stderr.write("A GitHub token is required to read the parent template\n");
       return 1;
     }
-    parent = resolveParent(destRoot, destRepo, token, values["source-ref"]);
+    parent = resolveParent(destRoot, destRepo, token, values["source-ref"], api);
   }
   if (!parent) {
     console.log("No parent template (not generated from a GitHub template, no `source` in config). Skip.");
@@ -292,7 +454,12 @@ export function main(argv = process.argv.slice(2)) {
 
     const changedFiles = [];
     const conflicts = [];
+    const lineConflicts = [];
+    const binaryConflicts = [];
+    const symlinks = [];
     const localExcluded = [];
+    // Every path the config selects and local_exclude does not refuse, changed or not.
+    const selected = [];
     for (const { relPath, strategy } of files) {
       const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
       if (isLocallyExcluded(destRel, excludePatterns)) {
@@ -300,7 +467,8 @@ export function main(argv = process.argv.slice(2)) {
         console.log(`locally excluded: ${destRel}`);
         continue;
       }
-      const { changed, conflict } = applyFile({
+      selected.push(destRel);
+      const { changed, conflict, symlink } = applyFile({
         sourceRoot,
         destRoot,
         relPath,
@@ -311,15 +479,26 @@ export function main(argv = process.argv.slice(2)) {
         config: sourceConfig,
       });
       if (changed) changedFiles.push(destRel);
-      if (conflict) conflicts.push(destRel);
+      if (conflict === "markers") conflicts.push(destRel);
+      else if (conflict === "line") lineConflicts.push(destRel);
+      else if (conflict === "binary") binaryConflicts.push(destRel);
+      if (symlink) symlinks.push(destRel);
     }
 
     const stateChanged = loadState(destRoot).sha !== headSha;
     if (!values["dry-run"]) writeState(destRoot, parent.repo, headSha);
-    const changed = changedFiles.length > 0 || stateChanged;
 
-    if (!changed) {
-      console.log("Already up to date");
+    // A pull request is noise only when nothing in the delta could ever be applied:
+    // every path is either unselected by the config or refused by local_exclude. As soon
+    // as a selected path changed upstream, one is needed — even with no file to write,
+    // because it carries the saved SHA the next delta is computed from.
+    const needsPullRequest = changedFiles.length > 0
+      || conflicts.length + binaryConflicts.length > 0
+      || (selected.length > 0 && stateChanged);
+    if (!needsPullRequest) {
+      console.log(stateChanged
+        ? "Only paths this repository never takes changed; no pull request to open"
+        : "Already up to date");
       appendOutput("changed", "false");
       return 0;
     }
@@ -330,16 +509,34 @@ export function main(argv = process.argv.slice(2)) {
       console.log("Conflicts:");
       for (const path of conflicts) console.log(`  - ${path}`);
     }
+    if (lineConflicts.length > 0) {
+      console.log("Merged line by line, check by hand:");
+      for (const path of lineConflicts) console.log(`  - ${path}`);
+    }
+    if (binaryConflicts.length > 0) {
+      console.log("Binary conflicts (kept this repository version):");
+      for (const path of binaryConflicts) console.log(`  - ${path}`);
+    }
+    if (symlinks.length > 0) {
+      console.log("Symlinks not synced:");
+      for (const path of symlinks) console.log(`  - ${path}`);
+    }
     if (values["dry-run"]) {
       console.log("Dry run: files were applied locally but no PR will be opened");
     }
 
-    const fileList = changedFiles.map((path) => `- \`${path}\``).join("\n") || "- (state only)";
+    const fileList = changedFiles.map((path) => `- \`${path}\``).join("\n")
+      || "- (nothing to write: this repository already has every selected change)";
     let body =
       `Automated sync from [\`${parent.repo}\`](https://github.com/${parent.repo}) ` +
       `(\`${parent.ref}\` @ \`${headSha.slice(0, 12)}\`).\n\n` +
       `Template delta: [\`${ancestorSha.slice(0, 12)}...${headSha.slice(0, 12)}\`](https://github.com/${parent.repo}/compare/${ancestorSha}...${headSha}).\n\n` +
       `Updated files:\n${fileList}\n`;
+    if (changedFiles.length === 0) {
+      body +=
+        "\nNothing needed writing here, but the parent changed a path this repository takes. " +
+        "This pull request advances the saved sync state only, so the next delta is computed from the right base.\n";
+    }
     if (localExcluded.length > 0) {
       body +=
         "\nSkipped because this repo lists them in `local_exclude`:\n" +
@@ -352,11 +549,29 @@ export function main(argv = process.argv.slice(2)) {
         conflicts.map((path) => `- \`${path}\``).join("\n") +
         "\nPlease resolve the conflict markers before merging.\n";
     }
+    if (lineConflicts.length > 0) {
+      body +=
+        "\nThese files could not be merged by key, so they were merged line by line; check them by hand:\n" +
+        lineConflicts.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
+    if (binaryConflicts.length > 0) {
+      body +=
+        "\nThe template changed files that cannot be merged, so this PR keeps the version this repository has:\n" +
+        binaryConflicts.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
+    if (symlinks.length > 0) {
+      body +=
+        "\nNot synced because they are symlinks:\n" +
+        symlinks.map((path) => `- \`${path}\``).join("\n") +
+        "\n";
+    }
     appendOutput("changed", "true");
     appendOutput("sha", headSha);
     appendOutput("title", `chore(template): sync from ${parent.repo}`);
     appendOutput("body", body);
-    appendOutput("draft", conflicts.length > 0 ? "true" : "false");
+    appendOutput("draft", conflicts.length + lineConflicts.length + binaryConflicts.length > 0 ? "true" : "false");
     return 0;
   } finally {
     if (workDir) rmSync(workDir, { recursive: true, force: true });

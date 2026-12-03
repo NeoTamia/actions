@@ -25,5 +25,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: template-sync/package-lock.json
+
+      - name: Install sync engine dependencies
+        working-directory: template-sync
+        run: npm ci
+
       - name: Run template-sync tests
         run: node --test template-sync/*.test.mjs
