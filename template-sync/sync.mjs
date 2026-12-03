@@ -150,6 +150,72 @@ function appendOutput(name, value) {
   }
 }
 
+/** A blocked sync must be visible in the run summary, not only in the log. */
+function appendSummary(text) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  appendFileSync(file, `${text}\n`);
+}
+
+export const SYNC_BRANCH = "chore/template-sync";
+
+/** The identity `create-pull-request` commits with, so its commits are recognisable. */
+export const SYNC_BOT_AUTHOR = {
+  name: "github-actions[bot]",
+  email: "41898282+github-actions[bot]@users.noreply.github.com",
+};
+
+/**
+ * A commit belongs to the sync through its author alone. A `Co-authored-by` trailer is
+ * noise: a human resolving conflicts commits as themselves, whatever they credit.
+ */
+function isSyncCommit(commit) {
+  const author = commit?.commit?.author ?? {};
+  const email = String(author.email ?? "").toLowerCase();
+  const name = String(author.name ?? "").toLowerCase();
+  return email === SYNC_BOT_AUTHOR.email || name === SYNC_BOT_AUTHOR.name;
+}
+
+/**
+ * Each run force-pushes `chore/template-sync`. A commit a human added there is a
+ * conflict resolution, so an open sync pull request carrying one must stop the run
+ * instead of being overwritten.
+ */
+export function syncPullRequestGuard({ destRepo, token, branch = SYNC_BRANCH, api = ghJson }) {
+  const pullRequests = api(
+    ["pr", "list", "--repo", destRepo, "--head", branch, "--state", "open", "--json", "number,url"],
+    token,
+    { check: false },
+  );
+  if (!Array.isArray(pullRequests)) {
+    return {
+      skip: true,
+      reason: `Could not list the open pull requests of ${destRepo} on ${branch}. Check the token: this run could force-push over a resolved one.`,
+    };
+  }
+  if (pullRequests.length === 0) return { skip: false };
+  for (const pullRequest of pullRequests) {
+    const url = pullRequest.url || `${destRepo} pull request #${pullRequest.number}`;
+    const commits = api(["api", `repos/${destRepo}/pulls/${pullRequest.number}/commits`], token, { check: false });
+    if (!Array.isArray(commits)) {
+      return {
+        skip: true,
+        reason: `Could not read the commits of the open pull request ${url}. Close it or check the token: this run would force-push over it.`,
+      };
+    }
+    const human = commits.find((commit) => !isSyncCommit(commit));
+    if (human) {
+      const author = human?.commit?.author?.name || "someone else";
+      return {
+        skip: true,
+        reason: `The open pull request ${url} on ${branch} has a commit authored by ${author}, not by the sync. ` +
+          "Review or close it first: this run would force-push over it.",
+      };
+    }
+  }
+  return { skip: false };
+}
+
 function gitMode(root, rev, relPath) {
   const result = run(["git", "ls-tree", rev, "--", relPath], { cwd: root, check: false });
   if (result.status !== 0) return null;
@@ -279,7 +345,7 @@ function cloneSource(fullName, ref, dest, token) {
   );
 }
 
-export function main(argv = process.argv.slice(2)) {
+export function main(argv = process.argv.slice(2), { api = ghJson } = {}) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -303,6 +369,19 @@ export function main(argv = process.argv.slice(2)) {
 
   const token = values.token || process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
   const localSource = values.source ? resolve(values.source) : "";
+  // A dry run never pushes, so it cannot wipe a human's commits on the sync branch.
+  const apiReady = token ? api : null;
+  if (apiReady && !values["dry-run"]) {
+    const guard = syncPullRequestGuard({ destRepo, token, api: apiReady });
+    if (guard.skip) {
+      console.log(`::warning::${guard.reason}`);
+      appendSummary(`### Template sync skipped\n\n${guard.reason}\n`);
+      appendOutput("changed", "false");
+      appendOutput("has_parent", "true");
+      return 0;
+    }
+  }
+
   let parent;
   if (localSource) {
     parent = {
@@ -314,7 +393,7 @@ export function main(argv = process.argv.slice(2)) {
       process.stderr.write("A GitHub token is required to read the parent template\n");
       return 1;
     }
-    parent = resolveParent(destRoot, destRepo, token, values["source-ref"]);
+    parent = resolveParent(destRoot, destRepo, token, values["source-ref"], api);
   }
   if (!parent) {
     console.log("No parent template (not generated from a GitHub template, no `source` in config). Skip.");
@@ -365,6 +444,8 @@ export function main(argv = process.argv.slice(2)) {
     const binaryConflicts = [];
     const symlinks = [];
     const localExcluded = [];
+    // Every path the config selects and local_exclude does not refuse, changed or not.
+    const selected = [];
     for (const { relPath, strategy } of files) {
       const destRel = mapPath(relPath, sourceId, destId, sourceConfig);
       if (isLocallyExcluded(destRel, excludePatterns)) {
@@ -372,6 +453,7 @@ export function main(argv = process.argv.slice(2)) {
         console.log(`locally excluded: ${destRel}`);
         continue;
       }
+      selected.push(destRel);
       const { changed, conflict, symlink } = applyFile({
         sourceRoot,
         destRoot,
@@ -391,12 +473,18 @@ export function main(argv = process.argv.slice(2)) {
 
     const stateChanged = loadState(destRoot).sha !== headSha;
     if (!values["dry-run"]) writeState(destRoot, parent.repo, headSha);
-    const changed = changedFiles.length > 0
-      || conflicts.length + lineConflicts.length + binaryConflicts.length > 0
-      || stateChanged;
 
-    if (!changed) {
-      console.log("Already up to date");
+    // A pull request is noise only when nothing in the delta could ever be applied:
+    // every path is either unselected by the config or refused by local_exclude. As soon
+    // as a selected path changed upstream, one is needed — even with no file to write,
+    // because it carries the saved SHA the next delta is computed from.
+    const needsPullRequest = changedFiles.length > 0
+      || conflicts.length + binaryConflicts.length > 0
+      || (selected.length > 0 && stateChanged);
+    if (!needsPullRequest) {
+      console.log(stateChanged
+        ? "Only paths this repository never takes changed; no pull request to open"
+        : "Already up to date");
       appendOutput("changed", "false");
       return 0;
     }
@@ -423,12 +511,18 @@ export function main(argv = process.argv.slice(2)) {
       console.log("Dry run: files were applied locally but no PR will be opened");
     }
 
-    const fileList = changedFiles.map((path) => `- \`${path}\``).join("\n") || "- (state only)";
+    const fileList = changedFiles.map((path) => `- \`${path}\``).join("\n")
+      || "- (nothing to write: this repository already has every selected change)";
     let body =
       `Automated sync from [\`${parent.repo}\`](https://github.com/${parent.repo}) ` +
       `(\`${parent.ref}\` @ \`${headSha.slice(0, 12)}\`).\n\n` +
       `Template delta: [\`${ancestorSha.slice(0, 12)}...${headSha.slice(0, 12)}\`](https://github.com/${parent.repo}/compare/${ancestorSha}...${headSha}).\n\n` +
       `Updated files:\n${fileList}\n`;
+    if (changedFiles.length === 0) {
+      body +=
+        "\nNothing needed writing here, but the parent changed a path this repository takes. " +
+        "This pull request advances the saved sync state only, so the next delta is computed from the right base.\n";
+    }
     if (localExcluded.length > 0) {
       body +=
         "\nSkipped because this repo lists them in `local_exclude`:\n" +

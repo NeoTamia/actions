@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { main, resolveAncestor, resolveParent } from "./sync.mjs";
+import { main, resolveAncestor, resolveParent, syncPullRequestGuard } from "./sync.mjs";
 import { STATE_PATH } from "./lib.mjs";
 
 function fixture(t) {
@@ -432,12 +432,196 @@ test("local_exclude keeps new parent files out of the child for good", (t) => {
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
   assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
   assert.match(log(), /locally excluded: protected\.txt/);
-  assert.match(output(), /Updated files:\n- \(state only\)/);
-  assert.match(output(), /`local_exclude`[\s\S]*`protected\.txt`/);
+  // Nothing but the saved SHA moved, so there is no pull request to open.
+  assert.match(output(), /changed=false/);
+  assert.doesNotMatch(output(), /Updated files/);
+  assert.match(log(), /no pull request/i);
   f.commit(f.dest);
   assert.equal(f.sync(), 0);
   assert.equal(existsSync(join(f.dest, "protected.txt")), false);
   assert.equal(f.git(f.dest, "status", "--porcelain"), "");
+});
+
+test("a state-only delta never opens a pull request", (t) => {
+  const f = fixture(t);
+  const output = captureOutput(t, f.root);
+  f.put(f.dest, ".github/template-sync.yml", localExclude("Acme/template", "app.txt")); f.commit(f.dest);
+  f.put(f.source, "template.txt", "updated\n\nsecond\n\nthird\n");
+  const head = f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(existsSync(join(f.dest, "app.txt")), false);
+  assert.match(output(), /changed=false/);
+  assert.doesNotMatch(output(), /^title=/m);
+  // The state still advances, so the same delta is not recomputed forever.
+  assert.equal(JSON.parse(readFileSync(join(f.dest, STATE_PATH))).sha, head);
+});
+
+/** A fake `gh` on PATH, so the guard is exercised through the real `ghJson`. */
+function fakeGh(t, { commits = [], pullRequest = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
+  const calls = join(dir, "calls");
+  const file = join(dir, "gh");
+  const pullRequests = pullRequest ? [{ number: 29, url: "https://github.com/Acme/app/pull/29" }] : [];
+  writeFileSync(file, `#!/bin/sh
+echo "$@" >> "${calls}"
+case "$1 $2" in
+  "pr list") echo '${JSON.stringify(pullRequests)}' ;;
+  "api repos/Acme/app/pulls/29/commits") echo '${JSON.stringify(commits)}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return () => (existsSync(calls) ? readFileSync(calls, "utf8") : "");
+}
+
+const BOT_AUTHOR = {
+  name: "github-actions[bot]",
+  email: "41898282+github-actions[bot]@users.noreply.github.com",
+};
+const HUMAN_AUTHOR = {
+  name: "alwyn974",
+  email: "47529956+alwyn974@users.noreply.github.com",
+};
+const commitBy = (author, message = "chore(template): sync from Acme/template") => ({
+  sha: "0".repeat(40),
+  commit: { author, message },
+});
+
+/** Capture the job summary the engine writes for a blocked sync. */
+function captureSummary(t, root) {
+  const file = join(root, "job-summary.md");
+  const previous = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = file;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = previous;
+  });
+  return () => (existsSync(file) ? readFileSync(file, "utf8") : "");
+}
+
+test("the guard reads an open sync pull request through the real gh", (t) => {
+  const calls = fakeGh(t, { commits: [commitBy(BOT_AUTHOR)] });
+  assert.deepEqual(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }), { skip: false });
+  assert.doesNotMatch(calls(), /api user/);
+});
+
+test("a human-authored commit on the open sync pull request blocks the sync", (t) => {
+  fakeGh(t, { commits: [commitBy(BOT_AUTHOR), commitBy(HUMAN_AUTHOR)] });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /pull\/29/);
+});
+
+test("a co-authored-by trailer does not make a bot commit human", (t) => {
+  fakeGh(t, {
+    commits: [commitBy(BOT_AUTHOR, "chore(template): sync from Acme/template\n\nCo-authored-by: alwyn974 <47529956+alwyn974@users.noreply.github.com>\n")],
+  });
+  assert.deepEqual(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }), { skip: false });
+});
+
+test("GITHUB_ACTOR never decides whose commit it is", (t) => {
+  process.env.GITHUB_ACTOR = "alwyn974";
+  t.after(() => delete process.env.GITHUB_ACTOR);
+  fakeGh(t, { commits: [commitBy(HUMAN_AUTHOR)] });
+  assert.equal(syncPullRequestGuard({ destRepo: "Acme/app", token: "t" }).skip, true);
+});
+
+test("the guard skips a pull request it cannot read", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-broken-"));
+  const file = join(dir, "gh");
+  writeFileSync(file, `#!/bin/sh
+case "$1 $2" in
+  "pr list") echo '[{"number":29,"url":"https://github.com/Acme/app/pull/29"}]' ;;
+  *) echo "HTTP 502" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /could not read|pull\/29/i);
+});
+
+test("the guard skips when it cannot list the open pull requests", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-list-broken-"));
+  const file = join(dir, "gh");
+  writeFileSync(file, `#!/bin/sh
+echo "HTTP 502" >&2; exit 1
+`);
+  chmodSync(file, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}:${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const guard = syncPullRequestGuard({ destRepo: "Acme/app", token: "t" });
+  assert.equal(guard.skip, true);
+  assert.match(guard.reason, /could not list/i);
+});
+
+test("a blocked sync warns, writes the job summary and changes nothing", (t) => {
+  const f = fixture(t);
+  fakeGh(t, { commits: [commitBy(HUMAN_AUTHOR)] });
+  const log = captureLog(t);
+  const summary = captureSummary(t, f.root);
+  const output = captureOutput(t, f.root);
+  f.put(f.source, "new.txt", "upstream\n"); f.commit(f.source);
+  assert.equal(main(["--source", f.source, "--dest", f.dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", "--token", "t"]), 0);
+  assert.equal(existsSync(join(f.dest, "new.txt")), false);
+  assert.match(log(), /::warning::.*pull\/29/);
+  assert.match(summary(), /pull\/29/);
+  assert.match(output(), /changed=false/);
+});
+
+test("an open sync pull request with only bot commits lets the sync run", (t) => {
+  const f = fixture(t);
+  fakeGh(t, { commits: [commitBy(BOT_AUTHOR)] });
+  f.put(f.source, "new.txt", "upstream\n"); f.commit(f.source);
+  assert.equal(main(["--source", f.source, "--dest", f.dest, "--dest-repo", "Acme/app", "--template-repo", "Acme/template", "--token", "t"]), 0);
+  assert.equal(readFileSync(join(f.dest, "new.txt"), "utf8"), "upstream\n");
+});
+
+test("a bump the child already has advances the state instead of a later false conflict", (t) => {
+  const f = fixture(t);
+  const baseline = '[versions]\nkotlin = "1"\npaper = "1"\n';
+  for (const cwd of [f.source, f.dest]) f.put(cwd, "versions.toml", baseline);
+  const base = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: base }));
+  // Both sides' Renovate bump kotlin to 2: the child reaches the value first.
+  f.put(f.dest, "versions.toml", '[versions]\nkotlin = "2"\npaper = "1"\n'); f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "2"\npaper = "1"\n'); f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  // Nothing to write, but the saved SHA must advance: otherwise the next delta
+  // starts from kotlin 1 and turns the parent's 3 into a conflict.
+  assert.match(output(), /changed=true/);
+  assert.match(output(), /saved sync state|state/i);
+  f.commit(f.dest);
+  f.put(f.source, "versions.toml", '[versions]\nkotlin = "3"\npaper = "1"\n'); f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.equal(readFileSync(join(f.dest, "versions.toml"), "utf8"), '[versions]\nkotlin = "3"\npaper = "1"\n');
+});
+
+test("a delta that only touches unselected paths still opens no pull request", (t) => {
+  const f = fixture(t);
+  const output = captureOutput(t, f.root);
+  // `.github/workflows/**` is hard-excluded, so this delta selects nothing.
+  f.put(f.source, ".github/workflows/build.yml", "name: build\n");
+  f.commit(f.source);
+  assert.equal(f.sync(), 0);
+  assert.match(output(), /changed=false/);
 });
 
 test("local_exclude keeps a three-way file the parent rewrote", (t) => {
