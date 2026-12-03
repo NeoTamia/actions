@@ -14,7 +14,6 @@ import {
   mapPath,
   mergeJson,
   mergeToml,
-  parseSimpleYaml,
   pathMatches,
   replacementPairs,
   substitute,
@@ -73,11 +72,10 @@ test("filename glob matches convention plugin", () => {
   );
 });
 
-test("yaml parser reads lists, bools, and nested identity maps", () => {
-  const parsed = parseSimpleYaml(`
-discover: true
+test("the config parser reads lists and nested identity maps", () => {
+  const config = parseConfig(`
 prefer_branch: dev
-exclude_repos:
+exclude:
   - archived-demo
 overwrite:
   - .editorconfig
@@ -91,14 +89,66 @@ identity:
     - README.md
     - settings.gradle.kts
 `.trim());
-  assert.equal(parsed.discover, true);
-  assert.equal(parsed.prefer_branch, "dev");
-  assert.deepEqual(parsed.exclude_repos, ["archived-demo"]);
-  assert.deepEqual(parsed.overwrite, [".editorconfig", "gradle/wrapper/**"]);
-  assert.equal(parsed.identity.prefix, "NT");
-  assert.equal(parsed.identity.extra["re.neotamia.kotlintemplate"], "re.{owner_slug}.{slug_no_prefix}");
-  assert.equal(parsed.identity.extra["neotamia-build"], "{slug}-build");
-  assert.deepEqual(parsed.identity.owner_files, ["README.md", "settings.gradle.kts"]);
+  assert.equal(config.prefer_branch, "dev");
+  assert.deepEqual(config.exclude, ["archived-demo"]);
+  assert.deepEqual(config.overwrite, [".editorconfig", "gradle/wrapper/**"]);
+  assert.equal(config.identity.prefix, "NT");
+  assert.equal(config.identity.extra["re.neotamia.kotlintemplate"], "re.{owner_slug}.{slug_no_prefix}");
+  assert.equal(config.identity.extra["neotamia-build"], "{slug}-build");
+  assert.deepEqual(config.identity.owner_files, ["README.md", "settings.gradle.kts"]);
+});
+
+test("a block list at its key's own indentation keeps the keys after it", () => {
+  const config = parseConfig("three_way:\n- a.txt\n- b.txt\nprefer_branch: dev\noverwrite:\n- c.txt\n");
+  assert.deepEqual(config.three_way, ["a.txt", "b.txt"]);
+  assert.equal(config.prefer_branch, "dev");
+  assert.deepEqual(config.overwrite, ["c.txt"]);
+});
+
+test("bad indentation fails loudly instead of dropping the rest of the file", () => {
+  assert.throws(() => parseConfig("three_way:\n\t- a.txt\n"), /template-sync\.yml/);
+  assert.throws(() => parseConfig("three_way: [unclosed\n"), /template-sync\.yml/);
+});
+
+test("an unknown top-level key is an error naming it and the valid ones", () => {
+  assert.throws(() => parseConfig("three-way:\n  - a.txt\n"), /unknown key "three-way"/);
+  assert.throws(() => parseConfig("three-way:\n  - a.txt\n"), /three_way/);
+});
+
+test("values keep a hash and scalar settings are always strings", () => {
+  const config = parseConfig("exclude:\n  - foo#bar\nsource_ref: 2\nsource: true\n");
+  assert.deepEqual(config.exclude, ["foo#bar"]);
+  assert.equal(config.source_ref, "2");
+  assert.equal(config.source, "true");
+});
+
+test("a duplicate key is an error", () => {
+  assert.throws(() => parseConfig("prefer_branch: dev\nprefer_branch: main\n"), /prefer_branch/);
+});
+
+test("an unknown key under identity is an error naming it and the valid ones", () => {
+  assert.throws(() => parseConfig("identity:\n  extras:\n    a: b\n"), /identity: unknown key "extras"/);
+  assert.throws(() => parseConfig("identity:\n  extras:\n    a: b\n"), /extra.*owner_files/);
+  assert.throws(() => parseConfig("identity:\n  owner_file:\n    - README.md\n"), /unknown key "owner_file"/);
+});
+
+test("scalar settings keep their exact text", () => {
+  const config = parseConfig("source_sha: 1234567e10\nsource_ref: 2\nprefer_branch: true\n");
+  assert.equal(config.source_sha, "1234567e10");
+  assert.equal(config.source_ref, "2");
+  assert.equal(config.prefer_branch, "true");
+});
+
+test("lists and maps are still validated with every scalar read as text", () => {
+  assert.deepEqual(parseConfig("three_way:\n  - 2024\n  - true\n").three_way, ["2024", "true"]);
+  assert.deepEqual(parseConfig("three_way: [a, b]\n").three_way, ["a", "b"]);
+  assert.throws(() => parseConfig("three_way:\n  a: b\n"), /three_way.*glob patterns/);
+  assert.throws(() => parseConfig("identity:\n  extra:\n    - a\n"), /identity\.extra.*mapping/);
+});
+
+test("a flow sequence is a real list", () => {
+  assert.deepEqual(parseConfig("local_exclude: [a.txt, b.txt]\n").local_exclude, ["a.txt", "b.txt"]);
+  assert.deepEqual(parseConfig("three_way: [AGENTS.md]\n").three_way, ["AGENTS.md"]);
 });
 
 test("identityFromRepo is stack-agnostic", () => {
@@ -390,7 +440,7 @@ test("local_exclude accepts a single pattern and rejects what the parser cannot 
     ["a.txt", "Check.kt"],
   );
 
-  assert.throws(() => parseConfig("local_exclude: [a.txt, b.txt]\n"), /local_exclude.*block list/);
+  assert.deepEqual(parseConfig("local_exclude: [a.txt, b.txt]\n").local_exclude, ["a.txt", "b.txt"]);
   assert.throws(() => parseConfig("local_exclude:\n  a: b\n"), /local_exclude.*glob patterns/);
 });
 
@@ -400,6 +450,8 @@ test("local_exclude_parent must be a single repository", () => {
     parseConfig("local_exclude_parent: NeoTamia/kotlin-template\n").local_exclude_parent,
     "NeoTamia/kotlin-template",
   );
+  // A scalar setting is read as text, so a bare number never reaches the comparison.
+  assert.equal(parseConfig("local_exclude_parent: 2\n").local_exclude_parent, "2");
   assert.throws(
     () => parseConfig("local_exclude_parent:\n  - a\n  - b\n"),
     /local_exclude_parent.*"owner\/repo"/,

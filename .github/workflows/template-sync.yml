@@ -67,6 +67,17 @@ jobs:
           sparse-checkout: template-sync
           persist-credentials: false
 
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: .neotamia-actions/template-sync/package-lock.json
+
+      - name: Install sync engine dependencies
+        working-directory: .neotamia-actions/template-sync
+        run: npm ci --omit=dev
+
       - name: Apply parent template
         id: apply
         env:

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { parse as parseYaml } from "yaml";
 
 export const STATE_PATH = ".github/template-sync-state.json";
 export const CONFIG_PATH = ".github/template-sync.yml";
@@ -89,118 +90,94 @@ function globMatch(value, pattern) {
   return new RegExp(regex).test(value);
 }
 
-function stripInlineComment(rawLine) {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < rawLine.length; i += 1) {
-    const char = rawLine[i];
-    if (char === "'" && !inDouble) inSingle = !inSingle;
-    else if (char === '"' && !inSingle) inDouble = !inDouble;
-    else if (char === "#" && !inSingle && !inDouble) {
-      return rawLine.slice(0, i).replace(/[ \t]+$/, "");
-    }
-  }
-  return rawLine.replace(/[ \t]+$/, "");
+/** Settings the engine understands; anything else is a typo the sync must not ignore. */
+export const CONFIG_KEYS = [
+  "source",
+  "source_ref",
+  "source_sha",
+  "prefer_branch",
+  "overwrite",
+  "merge_toml",
+  "merge_json",
+  "three_way",
+  "exclude",
+  "local_exclude",
+  "local_exclude_parent",
+  "identity",
+];
+
+const STRING_KEYS = ["source", "source_ref", "source_sha", "prefer_branch"];
+const LIST_KEYS = ["overwrite", "merge_toml", "merge_json", "three_way", "exclude"];
+const IDENTITY_KEYS = ["prefix", "extra", "owner_files"];
+
+/** A single setting that must read as text; yaml may hand back a number or a bool. */
+function configString(field, value) {
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value) && value.length === 0) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  throw new Error(`${field}: expected a single value, got ${JSON.stringify(value)}`);
 }
 
-function unquote(value) {
-  if (
-    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-  ) {
-    return value.slice(1, -1);
-  }
-  return value;
-}
-
-function coerceScalar(raw) {
-  const value = unquote(raw);
-  const lowered = value.toLowerCase();
-  if (lowered === "true") return true;
-  if (lowered === "false") return false;
-  if (/^\d+$/.test(value)) return Number.parseInt(value, 10);
-  return value;
-}
-
-function parseMap(entries, index, indent) {
-  const map = {};
-  while (index < entries.length && entries[index].indent === indent && !entries[index].text.startsWith("- ")) {
-    const line = entries[index].text;
-    if (!line.includes(":")) {
-      throw new Error(`unsupported yaml line: ${line}`);
-    }
-    const colon = line.indexOf(":");
-    const key = unquote(line.slice(0, colon).trim());
-    const rest = line.slice(colon + 1).trim();
-    index += 1;
-    if (rest !== "") {
-      map[key] = coerceScalar(rest);
-      continue;
-    }
-    if (index < entries.length && entries[index].indent > indent) {
-      const nested = parseBlock(entries, index, entries[index].indent);
-      map[key] = nested.value;
-      index = nested.next;
-    } else {
-      map[key] = [];
-    }
-  }
-  return { value: map, next: index };
-}
-
-function parseList(entries, index, indent) {
-  const list = [];
-  while (index < entries.length && entries[index].indent === indent && entries[index].text.startsWith("- ")) {
-    const item = entries[index].text.replace(/^- /, "").trim();
-    index += 1;
-    if (item === "" && index < entries.length && entries[index].indent > indent) {
-      const nested = parseBlock(entries, index, entries[index].indent);
-      list.push(nested.value);
-      index = nested.next;
-    } else {
-      list.push(coerceScalar(item));
-    }
-  }
-  return { value: list, next: index };
-}
-
-function parseBlock(entries, index, indent) {
-  if (index >= entries.length) return { value: {}, next: index };
-  if (entries[index].text.startsWith("- ")) return parseList(entries, index, indent);
-  return parseMap(entries, index, indent);
-}
-
-export function parseSimpleYaml(text) {
-  const entries = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripInlineComment(rawLine);
-    if (!line.trim()) continue;
-    entries.push({ indent: line.match(/^ */)[0].length, text: line.trim() });
-  }
-  if (entries.length === 0) return {};
-  const parsed = parseBlock(entries, 0, entries[0].indent);
-  return parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value) ? parsed.value : {};
-}
-
-/** A glob list: a block list, a single pattern, or nothing. Anything else is a config error. */
+/** A glob list: a block list, a flow sequence, a single pattern, or nothing. Anything else is a config error. */
 function globList(field, value) {
-  if (Array.isArray(value)) return value.map((item) => String(item));
-  if (typeof value === "string") {
-    if (value === "[]") return [];
-    if (value.startsWith("[")) {
-      throw new Error(`${field}: expected a block list, got the flow sequence ${value}; use one "- pattern" line per entry`);
-    }
-    return value === "" ? [] : [value];
+  if (value === null || value === undefined) return [];
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (item !== null && typeof item === "object") {
+        throw new Error(`${field}: expected a list of glob patterns, got ${JSON.stringify(value)}`);
+      }
+      return String(item);
+    });
   }
+  if (typeof value === "string") return value === "" ? [] : [value];
   if (typeof value === "number" || typeof value === "boolean") return [String(value)];
   throw new Error(`${field}: expected a list of glob patterns, got ${JSON.stringify(value)}`);
 }
 
-/** A single `owner/repo`; the parser returns an empty list for a key with no value. */
+/** A single `owner/repo`. */
 function repoName(field, value) {
+  if (value === null || value === undefined) return "";
   if (typeof value === "string") return value;
-  if (Array.isArray(value) && value.length === 0) return "";
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
   throw new Error(`${field}: expected a single "owner/repo", got ${JSON.stringify(value)}`);
+}
+
+/** Point at the yaml line the parser refused; its own message names the problem, not the key. */
+function offendingLine(text, error) {
+  const offset = error.pos?.[0];
+  if (typeof offset !== "number") return "";
+  const lines = text.split(/\r?\n/);
+  const index = text.slice(0, offset).split(/\r?\n/).length - 1;
+  const source = lines[index]?.trim();
+  return source ? ` (line ${index + 1}: ${source})` : ` (line ${index + 1})`;
+}
+
+/**
+ * Parse the destination config with a real YAML parser, so indentation, quoting,
+ * comments and block/flow lists behave like yaml instead of like a line scanner.
+ * Unknown keys are refused: a silently ignored key is a sync that silently does
+ * the wrong thing.
+ */
+export function parseConfigText(text, file = CONFIG_PATH) {
+  let parsed;
+  try {
+    // `failsafe` keeps every scalar as written: `source_sha: 1234567e10` must not lose
+    // precision to a float. `uniqueKeys` (the default) turns a duplicated key into an error.
+    parsed = parseYaml(text, { schema: "failsafe", uniqueKeys: true, prettyErrors: false });
+  } catch (error) {
+    throw new Error(`${file}: ${error.message}${offendingLine(text, error)}`);
+  }
+  if (parsed === null || parsed === undefined) return {};
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${file}: expected a mapping of settings, got ${JSON.stringify(parsed)}`);
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!CONFIG_KEYS.includes(key)) {
+      throw new Error(`${file}: unknown key "${key}"; valid keys are ${CONFIG_KEYS.join(", ")}`);
+    }
+  }
+  return parsed;
 }
 
 export function loadConfig(root, { readFile = readFileSync } = {}) {
@@ -212,38 +189,41 @@ export function loadConfig(root, { readFile = readFileSync } = {}) {
     return config;
   }
 
-  const parsed = parseSimpleYaml(text);
-  for (const field of [
-    "source",
-    "source_ref",
-    "source_sha",
-    "prefer_branch",
-    "overwrite",
-    "merge_toml",
-    "merge_json",
-    "three_way",
-    "exclude",
-  ]) {
-    if (!(field in parsed)) continue;
-    let value = parsed[field];
-    if ((field === "source" || field === "source_ref") && Array.isArray(value) && value.length === 0) {
-      value = "";
-    }
-    config[field] = value;
+  const parsed = parseConfigText(text);
+  for (const field of STRING_KEYS) {
+    if (field in parsed) config[field] = configString(field, parsed[field]);
+  }
+  for (const field of LIST_KEYS) {
+    if (field in parsed) config[field] = globList(field, parsed[field]);
   }
   if ("local_exclude" in parsed) config.local_exclude = globList("local_exclude", parsed.local_exclude);
   if ("local_exclude_parent" in parsed) {
     config.local_exclude_parent = repoName("local_exclude_parent", parsed.local_exclude_parent);
   }
-  if (parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)) {
-    if (typeof parsed.identity.prefix === "string") {
-      config.identity.prefix = parsed.identity.prefix;
+  const identity = parsed.identity;
+  if (identity !== null && identity !== undefined) {
+    if (typeof identity !== "object" || Array.isArray(identity)) {
+      throw new Error(`identity: expected a mapping, got ${JSON.stringify(identity)}`);
     }
-    if (parsed.identity.extra && typeof parsed.identity.extra === "object" && !Array.isArray(parsed.identity.extra)) {
-      config.identity.extra = parsed.identity.extra;
+    for (const key of Object.keys(identity)) {
+      if (!IDENTITY_KEYS.includes(key)) {
+        throw new Error(`identity: unknown key "${key}"; valid keys are ${IDENTITY_KEYS.join(", ")}`);
+      }
     }
-    if (Array.isArray(parsed.identity.owner_files)) {
-      config.identity.owner_files = parsed.identity.owner_files;
+    if ("prefix" in identity) config.identity.prefix = configString("identity.prefix", identity.prefix);
+    if ("extra" in identity) {
+      const extra = identity.extra;
+      if (extra === null || extra === undefined) config.identity.extra = {};
+      else if (typeof extra !== "object" || Array.isArray(extra)) {
+        throw new Error(`identity.extra: expected a mapping of literal to replacement, got ${JSON.stringify(extra)}`);
+      } else {
+        config.identity.extra = Object.fromEntries(
+          Object.entries(extra).map(([literal, replacement]) => [literal, configString(`identity.extra.${literal}`, replacement)]),
+        );
+      }
+    }
+    if ("owner_files" in identity) {
+      config.identity.owner_files = globList("identity.owner_files", identity.owner_files);
     }
   }
   return config;
