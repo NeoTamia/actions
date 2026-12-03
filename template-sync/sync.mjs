@@ -297,7 +297,7 @@ export function applyFile({
     // and report it, instead of stopping the whole sync.
     log(`::warning::Binary conflict in ${destRel}: kept this repository's version`);
     return { changed: applyMode(), conflict: "binary" };
-  } else if (strategy === "merge_toml" || strategy === "merge_json") {
+  } else if ((strategy === "merge_toml" || strategy === "merge_json") && before !== null) {
     const merged = (strategy === "merge_toml" ? mergeToml : mergeJson)(texts.ancestor, texts.dest, texts.incoming);
     if (merged) {
       output = Buffer.from(merged.text);

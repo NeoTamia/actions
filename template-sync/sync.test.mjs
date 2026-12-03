@@ -207,6 +207,27 @@ test("JSON and TOML only apply changed upstream lines, preserving local keys", (
   assert.match(readFileSync(join(f.dest, "versions.toml"), "utf8"), /local = "custom"/);
 });
 
+test("a structured file deleted here and changed upstream is a conflict, not a silent restore", (t) => {
+  const f = fixture(t);
+  for (const cwd of [f.source, f.dest]) {
+    f.put(cwd, "package.json", '{\n  "a": 1\n}\n');
+    f.put(cwd, "versions.toml", '[versions]\na = "1"\n');
+  }
+  const baseline = f.commit(f.source); f.commit(f.dest);
+  f.put(f.dest, STATE_PATH, JSON.stringify({ template: "Acme/template", sha: baseline }));
+  rmSync(join(f.dest, "package.json")); rmSync(join(f.dest, "versions.toml"));
+  f.commit(f.dest);
+  f.put(f.source, "package.json", '{\n  "a": 2\n}\n');
+  f.put(f.source, "versions.toml", '[versions]\na = "2"\n');
+  f.commit(f.source);
+  const output = captureOutput(t, f.root);
+  assert.equal(f.sync(), 0);
+  assert.match(output(), /draft=true/);
+  for (const file of ["package.json", "versions.toml"]) {
+    assert.match(readFileSync(join(f.dest, file), "utf8"), /^<<<<<<< /m);
+  }
+});
+
 test("merge_toml keeps adjacent keys bumped on each side", (t) => {
   const f = fixture(t);
   const baseline = '[versions]\nkotlin = "1"\nshadow = "1"\n';
