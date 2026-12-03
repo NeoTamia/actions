@@ -285,6 +285,24 @@ test("mergeToml keeps adjacent keys bumped on each side", () => {
   assert.equal(merged.conflict, false);
 });
 
+test("mergeToml drops a table the parent deleted and this repository left alone", () => {
+  const ancestor = '[a]\nx = "1"\n\n[b]\ny = "1"\n\n[c]\nz = "1"\n';
+  const middle = mergeToml(ancestor, ancestor, '[a]\nx = "1"\n\n[c]\nz = "1"\n');
+  assert.equal(middle.text, '[a]\nx = "1"\n\n[c]\nz = "1"\n');
+  assert.equal(middle.conflict, false);
+
+  const last = mergeToml(ancestor, ancestor, '[a]\nx = "1"\n\n[b]\ny = "1"\n');
+  assert.equal(last.text, '[a]\nx = "1"\n\n[b]\ny = "1"\n');
+  assert.equal(last.conflict, false);
+});
+
+test("mergeToml asks a human when the parent deletes a table edited here", () => {
+  const ancestor = '[a]\nx = "1"\n\n[b]\ny = "1"\n';
+  const merged = mergeToml(ancestor, '[a]\nx = "1"\n\n[b]\ny = "2"\n', '[a]\nx = "1"\n');
+  assert.equal(merged.conflict, true);
+  assert.match(merged.text, /y = "2"/);
+});
+
 test("mergeToml never emits a key twice", () => {
   const ancestor = '[versions]\nkotlin = "1"\nshadow = "1"\n';
   const dest = '[versions]\nkotlin = "1"\npaper = "1"\nshadow = "1"\n';

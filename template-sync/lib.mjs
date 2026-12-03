@@ -540,7 +540,18 @@ export function mergeToml(ancestorText, destText, incomingText) {
       conflict = true;
       continue;
     }
-    if (destSection.header) out.push(destSection.header);
+    const ancestorSection = ancestorSections.get(id);
+    if (destSection.header && ancestorSection && !incomingSections.has(id)
+      && tomlSectionValues(destSection) === tomlSectionValues(ancestorSection)) {
+      // The parent deleted a table this repository left as it was. An empty header
+      // would still declare it, and add an element to an array of tables.
+      while (out.length > 0 && out[out.length - 1].trim() === "") out.pop();
+      continue;
+    }
+    if (destSection.header) {
+      if (destSection.blankBefore && out.length > 0 && out[out.length - 1].trim() !== "") out.push("");
+      out.push(destSection.header);
+    }
     const sectionStart = out.length;
     const ancestorValues = ancestorKeys.get(id) ?? new Map();
     const destValues = destKeys.get(id) ?? new Map();
