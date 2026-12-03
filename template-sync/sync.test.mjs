@@ -7,6 +7,12 @@ import { test } from "node:test";
 import { main, resolveAncestor, resolveParent, syncPullRequestGuard } from "./sync.mjs";
 import { STATE_PATH } from "./lib.mjs";
 
+// The fixtures are throwaway repositories. A variable inherited from an enclosing git
+// command (a hook, `git rebase -x`) would point their git calls at the real repository.
+for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"]) {
+  delete process.env[name];
+}
+
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "template-sync-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
