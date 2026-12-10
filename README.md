@@ -248,7 +248,7 @@ release-please:
   with:
     target-branch: "dev" # Optional
     default-branch: "main" # Optional
-    config-file: ".release-please-config.json" # Optional
+    config-file: "release-please-config.json" # Optional
     manifest-file: ".release-please-manifest.json" # Optional
     runs-on: "['ubuntu-latest']" # Optional
     committer-email: "47529956+alwyn974@users.noreply.github.com" # Optional
