@@ -48,6 +48,16 @@ on:
         required: false
         type: string
         default: "./gradlew publish"
+      maven-central:
+        description: "Also publish tagged releases to Maven Central"
+        required: false
+        type: boolean
+        default: false
+      maven-central-command:
+        description: "Optional Maven Central publish command to run (default to ./gradlew publishAndReleaseToMavenCentral -PmavenCentral=true)"
+        required: false
+        type: string
+        default: "./gradlew publishAndReleaseToMavenCentral -PmavenCentral=true"
       runs-on:
         description: "Optional label for the runner to run on"
         required: false
@@ -60,6 +70,18 @@ on:
       MAVEN_PASSWORD:
         description: "Password for Maven repository"
         required: true
+      MAVEN_CENTRAL_USERNAME:
+        description: "Username of the Central Portal user token"
+        required: false
+      MAVEN_CENTRAL_PASSWORD:
+        description: "Password of the Central Portal user token"
+        required: false
+      SIGNING_KEY:
+        description: "ASCII-armored private GPG key used to sign every publication"
+        required: false
+      SIGNING_PASSWORD:
+        description: "Passphrase of the GPG signing key"
+        required: false
 
 jobs:
   build-and-publish:
@@ -98,12 +120,54 @@ jobs:
             ${{ inputs.artifacts-to-upload-path }}
           retention-days: ${{ inputs.retention-days }}
 
+      # Central runs first, so a failed Central step stops the job before
+      # repo.neotamia.re is touched. A rejection by Central only fails this step
+      # when the Gradle plugin waits for validation (vanniktech 0.37.0+ by
+      # default); otherwise it shows only on central.sonatype.com. See README.
+      - name: Publish to Maven Central
+        if: ${{ inputs.publish && inputs.release && inputs.maven-central && startsWith(github.ref, 'refs/tags/') }}
+        env:
+          MAVEN_CENTRAL_COMMAND: ${{ inputs.maven-central-command }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ ! -x ./gradlew ]; then
+            chmod +x ./gradlew
+          fi
+
+          missing=""
+          # secret name = Gradle property it feeds (ORG_GRADLE_PROJECT_<property>)
+          for pair in MAVEN_CENTRAL_USERNAME=mavenCentralUsername MAVEN_CENTRAL_PASSWORD=mavenCentralPassword \
+                      SIGNING_KEY=signingInMemoryKey SIGNING_PASSWORD=signingInMemoryKeyPassword; do
+            var="ORG_GRADLE_PROJECT_${pair#*=}"
+            if [ -z "${!var}" ]; then
+              missing="$missing ${pair%%=*}"
+            fi
+          done
+
+          if [ -n "$missing" ]; then
+            echo "::error::Maven Central publishing is enabled but these secrets are empty:$missing"
+            exit 1
+          fi
+
+          # a blank command would make eval succeed without uploading anything
+          if [ -z "${MAVEN_CENTRAL_COMMAND//[[:space:]]/}" ]; then
+            echo "::error::maven-central-command is empty"
+            exit 1
+          fi
+
+          eval "$MAVEN_CENTRAL_COMMAND"
+
       - name: Publish project
         if: ${{ github.event_name != 'pull_request' && inputs.publish }}
         env:
           RELEASE: ${{ inputs.release }}
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           if [ "$RELEASE" != "true" ]; then
             ${{ inputs.publish-command }}
