@@ -47,9 +47,17 @@ The step only runs for a tag: the event is not `pull_request`, `publish`, `relea
 immutable, so a manual `release: true` run on a branch never reaches it. Snapshots stay on
 `repo.neotamia.re`.
 
-It runs **before** the `repo.neotamia.re` publish. Central is the strict validator: a rejection
-(a missing signature, wrong coordinates, a snapshot version) fails the job while nothing has been
-deployed anywhere yet, and rerunning retries both steps.
+It runs **before** the `repo.neotamia.re` publish, so a failed Central step stops the job before
+anything reaches `repo.neotamia.re`. Whether a rejection by Central (a missing signature, wrong
+coordinates, a snapshot version) fails that step depends on the Gradle plugin:
+
+- `com.vanniktech.maven.publish` 0.37.0 and later wait for Central to validate the deployment by
+  default (`SONATYPE_DEPLOYMENT_VALIDATION=VALIDATED`). A rejection fails the step while nothing has
+  been deployed anywhere, and a new run retries both steps.
+- Older versions, such as 0.34.0, or `SONATYPE_DEPLOYMENT_VALIDATION=NONE` return once the bundle is
+  uploaded. Only an upload error fails the step: a rejection shows up only on
+  [central.sonatype.com](https://central.sonatype.com/publishing/deployments), after the job has
+  published to `repo.neotamia.re`, so check the deployment there after each release.
 
 The opposite order needs a human. If Central succeeded and the `repo.neotamia.re` step failed, a
 plain rerun fails at Central — the same version cannot be uploaded there twice — and never reaches
