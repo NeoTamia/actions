@@ -59,11 +59,13 @@ coordinates, a snapshot version) fails that step depends on the Gradle plugin:
   [central.sonatype.com](https://central.sonatype.com/publishing/deployments), after the job has
   published to `repo.neotamia.re`, so check the deployment there after each release.
 
-The opposite order needs a human. If Central succeeded and the `repo.neotamia.re` step failed, a
-plain rerun fails at Central — the same version cannot be uploaded there twice — and never reaches
-the second step. Set the caller's `MAVEN_CENTRAL` repository variable to `false` (callers usually pass
-`maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }}`) and rerun the job so only `repo.neotamia.re`
-is published, then set it back; or publish that version to `repo.neotamia.re` by hand.
+If Central succeeded and the `repo.neotamia.re` step failed, running the job again fails at
+Central — the same version cannot be uploaded there twice — and never reaches the second step.
+Re-running the failed run is not reliable either: it can reuse the original variable values. Instead,
+start a new `workflow_dispatch` run of the caller's workflow on the tag with Central turned off (set
+the caller's `MAVEN_CENTRAL` repository variable to `false` first and back afterwards, since callers
+usually pass `maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }}`, or have the caller pass
+`maven-central: false`), or publish that version to `repo.neotamia.re` by hand.
 
 The workflow only drives Gradle; the project holds the other half of the contract the default
 command relies on:
@@ -96,6 +98,8 @@ They are exposed to Gradle as `ORG_GRADLE_PROJECT_mavenCentralUsername`,
 workflows expose the signing key and its passphrase the same way, and that step is the one that runs
 on every publish: every artifact published there is signed when `SIGNING_KEY` is set, snapshots
 included, not only releases.
+A wrong `SIGNING_PASSWORD` while `SIGNING_KEY` is set therefore breaks every publish, snapshots
+included, not only Central releases.
 
 Callers opt in with a repository or organization Actions variable and inherit the org secrets:
 
