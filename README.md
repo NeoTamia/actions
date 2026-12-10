@@ -22,7 +22,7 @@ build-and-publish:
     build-command: "./gradlew build" # Optional
     publish-command: "./gradlew publish" # Optional
     maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }} # Optional
-    maven-central-command: "./gradlew publishAndReleaseToMavenCentral" # Optional
+    maven-central-command: "./gradlew publishAndReleaseToMavenCentral -PmavenCentral=true" # Optional
     artifacts-to-upload-path: "build/repo/*.jar" # Optional
     retention-days: 4 # Optional
     runs-on: "['ubuntu-latest']" # Optional
@@ -42,9 +42,30 @@ build-and-publish:
 Set `maven-central: true` to also publish to the [Central Portal](https://central.sonatype.com).
 Nothing changes when it is false: only `repo.neotamia.re` is published, exactly as before.
 
-Central is only published for releases, and never on a `pull_request`: the extra step runs when
-the event is not `pull_request` and `publish`, `release` and `maven-central` are all true. Snapshots
-stay on `repo.neotamia.re`.
+The step only runs for a tag: the event is not `pull_request`, `publish`, `release` and
+`maven-central` are all true, **and** `github.ref` starts with `refs/tags/`. A Central release is
+immutable, so a manual `release: true` run on a branch never reaches it. Snapshots stay on
+`repo.neotamia.re`.
+
+It runs **before** the `repo.neotamia.re` publish. Central is the strict validator: a rejection
+(a missing signature, wrong coordinates, a snapshot version) fails the job while nothing has been
+deployed anywhere yet, and rerunning retries both steps.
+
+The opposite order needs a human. If Central succeeded and the `repo.neotamia.re` step failed, a
+plain rerun fails at Central — the same version cannot be uploaded there twice — and never reaches
+the second step. Rerun the job with `maven-central: false` so only `repo.neotamia.re` is published,
+or publish that version to `repo.neotamia.re` by hand.
+
+The workflow only drives Gradle; the project holds the other half of the contract the default
+command relies on:
+
+- the Central target is registered only when `-PmavenCentral=true` is passed explicitly, never
+  because credentials exist, which is why the default `maven-central-command` carries the flag;
+- a `-SNAPSHOT` version is refused, so a snapshot cannot be uploaded;
+- signing is enabled only when `signingInMemoryKey` is non-blank, so the four secrets below are what
+  make an upload acceptable.
+
+Override `maven-central-command` to run another task, and keep `-PmavenCentral=true` on it.
 
 The step requires all four optional secrets; if one of `MAVEN_CENTRAL_USERNAME`,
 `MAVEN_CENTRAL_PASSWORD`, `SIGNING_KEY` or `SIGNING_PASSWORD` is empty it fails with an error
@@ -62,8 +83,10 @@ What each secret is:
 They are exposed to Gradle as `ORG_GRADLE_PROJECT_mavenCentralUsername`,
 `ORG_GRADLE_PROJECT_mavenCentralPassword`, `ORG_GRADLE_PROJECT_signingInMemoryKey` and
 `ORG_GRADLE_PROJECT_signingInMemoryKeyPassword`, which is where the
-`com.vanniktech.maven.publish` plugin reads them from. The signing key and its passphrase are also
-passed to the `repo.neotamia.re` publish step, so releases there are signed too when a key exists.
+`com.vanniktech.maven.publish` plugin reads them from. On the `repo.neotamia.re` publish step both
+workflows expose the signing key and its passphrase the same way, and that step is the one that runs
+on every publish: every artifact published there is signed when `SIGNING_KEY` is set, snapshots
+included, not only releases.
 
 Callers opt in with a repository or organization Actions variable and inherit the org secrets:
 
@@ -118,13 +141,25 @@ publish:
     build-cache: "gradle" # Optional
     publish-command: "./gradlew publish" # Optional
     default-branch: "main" # Optional
+    maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }} # Optional
+    maven-central-command: "./gradlew publishAndReleaseToMavenCentral -PmavenCentral=true" # Optional
     runs-on: "['ubuntu-latest']" # Optional
   secrets: inherit
   #or
   secrets:
     MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
     MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+    MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }} # Optional
+    MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }} # Optional
+    SIGNING_KEY: ${{ secrets.SIGNING_KEY }} # Optional
+    SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }} # Optional
 ```
+
+Maven Central works exactly as in [JVM Build and Publish](#maven-central): the same `maven-central`
+and `maven-central-command` inputs, the same four optional secrets, the signing key on its
+`repo.neotamia.re` step, and the same tag-only Central step running before it. With
+`maven-central: false` the job publishes to `repo.neotamia.re` exactly as before. This workflow has
+no `publish` input, so `release: true` on a tag is all the Central condition needs.
 
 - [JVM Test](./.github/workflows/jvm-test.yml)
 
