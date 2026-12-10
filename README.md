@@ -6,7 +6,7 @@ This repository contains a collection of [reusable actions](https://docs.github.
 
 - [JVM Build and Publish](./.github/workflows/jvm-build-and-publish.yml)
 
-This action is used to automatically build and publish a java/kotlin project to a Maven repository.
+This action is used to automatically build and publish a java/kotlin project to a Maven repository, optionally to [Maven Central](#maven-central) as well.
 
 ### Usage
 
@@ -21,6 +21,8 @@ build-and-publish:
     build-cache: "gradle" # Optional
     build-command: "./gradlew build" # Optional
     publish-command: "./gradlew publish" # Optional
+    maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }} # Optional
+    maven-central-command: "./gradlew publishAndReleaseToMavenCentral" # Optional
     artifacts-to-upload-path: "build/repo/*.jar" # Optional
     retention-days: 4 # Optional
     runs-on: "['ubuntu-latest']" # Optional
@@ -29,7 +31,56 @@ build-and-publish:
   secrets:
     MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
     MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+    MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }} # Optional
+    MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }} # Optional
+    SIGNING_KEY: ${{ secrets.SIGNING_KEY }} # Optional
+    SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }} # Optional
 ```
+
+#### Maven Central
+
+Set `maven-central: true` to also publish to the [Central Portal](https://central.sonatype.com).
+Nothing changes when it is false: only `repo.neotamia.re` is published, exactly as before.
+
+Central is only published for releases, and never on a `pull_request`: the extra step runs when
+the event is not `pull_request` and `publish`, `release` and `maven-central` are all true. Snapshots
+stay on `repo.neotamia.re`.
+
+The step requires all four optional secrets; if one of `MAVEN_CENTRAL_USERNAME`,
+`MAVEN_CENTRAL_PASSWORD`, `SIGNING_KEY` or `SIGNING_PASSWORD` is empty it fails with an error
+listing the missing ones instead of attempting an unsigned or unauthenticated upload. Secrets are
+only ever passed as environment variables, never interpolated into the script.
+
+What each secret is:
+
+- `MAVEN_CENTRAL_USERNAME` / `MAVEN_CENTRAL_PASSWORD` — the Central Portal **user token**
+  (central.sonatype.com → Account → Generate User Token), not the account password.
+- `SIGNING_KEY` — the ASCII-armored private GPG key, exported with
+  `gpg --armor --export-secret-keys <key-id>`.
+- `SIGNING_PASSWORD` — the passphrase of that key.
+
+They are exposed to Gradle as `ORG_GRADLE_PROJECT_mavenCentralUsername`,
+`ORG_GRADLE_PROJECT_mavenCentralPassword`, `ORG_GRADLE_PROJECT_signingInMemoryKey` and
+`ORG_GRADLE_PROJECT_signingInMemoryKeyPassword`, which is where the
+`com.vanniktech.maven.publish` plugin reads them from. The signing key and its passphrase are also
+passed to the `repo.neotamia.re` publish step, so releases there are signed too when a key exists.
+
+Callers opt in with a repository or organization Actions variable and inherit the org secrets:
+
+```yaml
+build-and-publish:
+  uses: NeoTamia/actions/.github/workflows/jvm-build-and-publish.yml@main
+  with:
+    publish: true
+    release: ${{ startsWith(github.ref, 'refs/tags/') }}
+    maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }}
+  secrets: inherit
+```
+
+`secrets: inherit` is what makes the four secrets reach the workflow; naming them explicitly in the
+`secrets:` block works too. The Gradle side needs the `com.vanniktech.maven.publish` plugin
+configured for the Central Portal and the `publishAndReleaseToMavenCentral` task available, which is
+what `maven-central-command` runs by default.
 
 - [JVM Build](./.github/workflows/jvm-build.yml)
 

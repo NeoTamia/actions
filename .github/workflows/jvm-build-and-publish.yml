@@ -48,6 +48,16 @@ on:
         required: false
         type: string
         default: "./gradlew publish"
+      maven-central:
+        description: "Also publish releases to Maven Central"
+        required: false
+        type: boolean
+        default: false
+      maven-central-command:
+        description: "Optional Maven Central publish command to run (default to ./gradlew publishAndReleaseToMavenCentral)"
+        required: false
+        type: string
+        default: "./gradlew publishAndReleaseToMavenCentral"
       runs-on:
         description: "Optional label for the runner to run on"
         required: false
@@ -60,6 +70,18 @@ on:
       MAVEN_PASSWORD:
         description: "Password for Maven repository"
         required: true
+      MAVEN_CENTRAL_USERNAME:
+        description: "Username of the Central Portal user token"
+        required: false
+      MAVEN_CENTRAL_PASSWORD:
+        description: "Password of the Central Portal user token"
+        required: false
+      SIGNING_KEY:
+        description: "ASCII-armored private GPG key used to sign releases"
+        required: false
+      SIGNING_PASSWORD:
+        description: "Passphrase of the GPG signing key"
+        required: false
 
 jobs:
   build-and-publish:
@@ -104,9 +126,36 @@ jobs:
           RELEASE: ${{ inputs.release }}
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           if [ "$RELEASE" != "true" ]; then
             ${{ inputs.publish-command }}
           else
             ${{ inputs.publish-command }} -Drepository.name=releases
           fi
+
+      - name: Publish to Maven Central
+        if: ${{ github.event_name != 'pull_request' && inputs.publish && inputs.release && inputs.maven-central }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          MAVEN_CENTRAL_COMMAND: ${{ inputs.maven-central-command }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          missing=""
+          for name in MAVEN_CENTRAL_USERNAME MAVEN_CENTRAL_PASSWORD SIGNING_KEY SIGNING_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              missing="$missing $name"
+            fi
+          done
+
+          if [ -n "$missing" ]; then
+            echo "::error::Maven Central publishing is enabled but these secrets are empty:$missing"
+            exit 1
+          fi
+
+          $MAVEN_CENTRAL_COMMAND
