@@ -125,10 +125,6 @@ jobs:
       - name: Publish to Maven Central
         if: ${{ github.event_name != 'pull_request' && inputs.publish && inputs.release && inputs.maven-central && startsWith(github.ref, 'refs/tags/') }}
         env:
-          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
           MAVEN_CENTRAL_COMMAND: ${{ inputs.maven-central-command }}
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
@@ -140,9 +136,12 @@ jobs:
           fi
 
           missing=""
-          for name in MAVEN_CENTRAL_USERNAME MAVEN_CENTRAL_PASSWORD SIGNING_KEY SIGNING_PASSWORD; do
-            if [ -z "${!name}" ]; then
-              missing="$missing $name"
+          # secret name = Gradle property it feeds (ORG_GRADLE_PROJECT_<property>)
+          for pair in MAVEN_CENTRAL_USERNAME=mavenCentralUsername MAVEN_CENTRAL_PASSWORD=mavenCentralPassword \
+                      SIGNING_KEY=signingInMemoryKey SIGNING_PASSWORD=signingInMemoryKeyPassword; do
+            var="ORG_GRADLE_PROJECT_${pair#*=}"
+            if [ -z "${!var}" ]; then
+              missing="$missing ${pair%%=*}"
             fi
           done
 
