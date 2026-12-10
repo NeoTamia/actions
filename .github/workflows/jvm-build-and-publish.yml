@@ -152,6 +152,12 @@ jobs:
             exit 1
           fi
 
+          # a blank command would make eval succeed without uploading anything
+          if [ -z "${MAVEN_CENTRAL_COMMAND//[[:space:]]/}" ]; then
+            echo "::error::maven-central-command is empty"
+            exit 1
+          fi
+
           eval "$MAVEN_CENTRAL_COMMAND"
 
       - name: Publish project
