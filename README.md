@@ -53,8 +53,9 @@ deployed anywhere yet, and rerunning retries both steps.
 
 The opposite order needs a human. If Central succeeded and the `repo.neotamia.re` step failed, a
 plain rerun fails at Central — the same version cannot be uploaded there twice — and never reaches
-the second step. Rerun the job with `maven-central: false` so only `repo.neotamia.re` is published,
-or publish that version to `repo.neotamia.re` by hand.
+the second step. Set the caller's `MAVEN_CENTRAL` repository variable to `false` (callers usually pass
+`maven-central: ${{ vars.MAVEN_CENTRAL == 'true' }}`) and rerun the job so only `repo.neotamia.re`
+is published, then set it back; or publish that version to `repo.neotamia.re` by hand.
 
 The workflow only drives Gradle; the project holds the other half of the contract the default
 command relies on:
