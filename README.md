@@ -42,8 +42,8 @@ build-and-publish:
 Set `maven-central: true` to also publish to the [Central Portal](https://central.sonatype.com).
 Nothing changes when it is false: only `repo.neotamia.re` is published, exactly as before.
 
-The step only runs for a tag: the event is not `pull_request`, `publish`, `release` and
-`maven-central` are all true, **and** `github.ref` starts with `refs/tags/`. A Central release is
+The step only runs for a tag: `publish`, `release` and `maven-central` are all true **and**
+`github.ref` starts with `refs/tags/`, which a `pull_request` event never has. A Central release is
 immutable, so a manual `release: true` run on a branch never reaches it. Snapshots stay on
 `repo.neotamia.re`.
 
