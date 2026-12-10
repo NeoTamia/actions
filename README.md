@@ -2,6 +2,24 @@
 
 This repository contains a collection of [reusable actions](https://docs.github.com/en/actions/using-workflows/reusing-workflows) for NeoTamia.
 
+## Versioning
+
+Releases follow [semantic versioning](https://semver.org) and are tagged `vX.Y.Z`. A breaking change (an input
+removed or renamed, a changed default or behaviour) bumps the major version; new inputs or workflows bump the minor
+one; fixes bump the patch one. [release-please](https://github.com/googleapis/release-please) opens the release PR
+from the conventional commits on `main`, and merging it creates the tag, the GitHub release and the changelog.
+
+The major tag (`v1`, `v2`…) is moved to every new release of that major line. Pick one of:
+
+```yaml
+# pinned (recommended): Renovate/Dependabot open a PR for each new release, majors included
+uses: NeoTamia/actions/.github/workflows/jvm-build.yml@<commit sha> # v1.2.3
+# follow the major line: fixes and features arrive without a PR, breaking changes never do
+uses: NeoTamia/actions/.github/workflows/jvm-build.yml@v1
+```
+
+Avoid `@main`: it receives breaking changes as soon as they are merged.
+
 ## Available Actions
 
 - [JVM Build and Publish](./.github/workflows/jvm-build-and-publish.yml)
@@ -12,7 +30,7 @@ This action is used to automatically build and publish a java/kotlin project to 
 
 ```yaml
 build-and-publish:
-  uses: NeoTamia/actions/.github/workflows/jvm-build-and-publish.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-build-and-publish.yml@v1
   with:
     publish: true # Optional
     release: false # Optional
@@ -105,7 +123,7 @@ Callers opt in with a repository or organization Actions variable and inherit th
 
 ```yaml
 build-and-publish:
-  uses: NeoTamia/actions/.github/workflows/jvm-build-and-publish.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-build-and-publish.yml@v1
   with:
     publish: true
     release: ${{ startsWith(github.ref, 'refs/tags/') }}
@@ -126,7 +144,7 @@ This action is used to automatically build a java/kotlin project.
 
 ```yaml
 build:
-  uses: NeoTamia/actions/.github/workflows/jvm-build.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-build.yml@v1
   with:
     java-version: "21" # Optional
     java-distribution: "zulu" # Optional
@@ -146,7 +164,7 @@ This action is used to automatically publish a java/kotlin project to a Maven re
 
 ```yaml
 publish:
-  uses: NeoTamia/actions/.github/workflows/jvm-publish.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-publish.yml@v1
   with:
     release: false # Optional
     java-version: "21" # Optional
@@ -182,7 +200,7 @@ This action is used to automatically run tests for a java/kotlin project.
 
 ```yaml
 test:
-  uses: NeoTamia/actions/.github/workflows/jvm-test.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-test.yml@v1
   permissions:
     checks: write
     pull-requests: write
@@ -205,7 +223,7 @@ This action is used to automatically create a new issue when a commit containing
 
 ```yaml
 todo:
-  uses: NeoTamia/actions/.github/workflows/todo.yml@main
+  uses: NeoTamia/actions/.github/workflows/todo.yml@v1
   permissions:
     issues: write
     contents: read
@@ -223,7 +241,7 @@ This action is used to automatically create a new release PR when a commit is pu
 
 ```yaml
 release-please:
-  uses: NeoTamia/actions/.github/workflows/release-please.yml@main
+  uses: NeoTamia/actions/.github/workflows/release-please.yml@v1
   permissions:
     contents: write
     pull-requests: write
@@ -250,7 +268,7 @@ This action is used to automatically create a gitflow release when a release PR 
 
 ```yaml
 gitflow-release:
-  uses: NeoTamia/actions/.github/workflows/gitflow-release.yml@main
+  uses: NeoTamia/actions/.github/workflows/gitflow-release.yml@v1
   permissions:
     contents: write
   with:
@@ -573,7 +591,7 @@ concurrency:
 jobs:
   sync:
     name: Pull parent template
-    uses: NeoTamia/actions/.github/workflows/template-sync.yml@main
+    uses: NeoTamia/actions/.github/workflows/template-sync.yml@v1
     permissions:
       contents: write
       pull-requests: write
@@ -590,7 +608,7 @@ This action is used to automatically run lint checks for a java/kotlin project.
 
 ```yaml
 lint:
-  uses: NeoTamia/actions/.github/workflows/jvm-lint.yml@main
+  uses: NeoTamia/actions/.github/workflows/jvm-lint.yml@v1
   permissions:
     contents: read
     checks: write
