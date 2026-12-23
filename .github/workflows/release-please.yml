@@ -58,6 +58,9 @@ on:
       paths_released:
         description: "A JSON string of the array of paths that had releases created ([] if )"
         value: ${{ jobs.release-please.outputs.paths_released }}
+      tag_names:
+        description: "Space-separated tags of every release created in this run, for all components ('' if none)"
+        value: ${{ jobs.release-please.outputs.tag_names }}
       prs_created:
         description: "Boolean if any pull request was created or updated"
         value: ${{ jobs.release-please.outputs.prs_created }}
@@ -107,6 +110,7 @@ jobs:
       outputs: ${{ toJson(steps.release-please.outputs) }}
       releases_created: ${{ steps.release-please.outputs.releases_created }}
       paths_released: ${{ steps.release-please.outputs.paths_released }}
+      tag_names: ${{ steps.released-tags.outputs.tag_names }}
       prs_created: ${{ steps.release-please.outputs.prs_created }}
       pr: ${{ steps.release-please.outputs.pr }}
       prs: ${{ steps.release-please.outputs.prs }}
@@ -137,3 +141,19 @@ jobs:
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
           target-branch: ${{ inputs.target-branch }}
+
+      # A manifest release can cut several components at once (api-v1.2.0 web-v0.4.0). The action
+      # only exposes them per path, so collect every tag for callers such as gitflow-release.
+      - name: Collect released tags
+        id: released-tags
+        env:
+          OUTPUTS: ${{ toJSON(steps.release-please.outputs) }}
+        run: |
+          tags=$(jq -r '
+            . as $out
+            | (($out.paths_released // "[]") | fromjson)
+            | map(if . == "." then $out.tag_name else $out["\(.)--tag_name"] end)
+            | map(select(. != null and . != ""))
+            | join(" ")
+          ' <<<"$OUTPUTS")
+          echo "tag_names=$tags" >> "$GITHUB_OUTPUT"

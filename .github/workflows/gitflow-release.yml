@@ -11,6 +11,11 @@ on:
         description: "Version to be set in the project"
         required: true
         type: string
+      tag-names:
+        description: "Optional space-separated tags released together (release-please `tag_names` output). One promotion to the default branch covers them all; defaults to tag-name"
+        required: false
+        type: string
+        default: ""
       target-branch:
         description: "Optional branch to target for release"
         required: false
@@ -48,7 +53,7 @@ on:
 
 jobs:
   gitflow-release:
-    name: Gitflow Release - Root
+    name: Gitflow Release
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     permissions:
       contents: write
@@ -66,30 +71,36 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
 
-      - name: Release root component
+      - name: Promote the release
         env:
           release_version: ${{ inputs.tag-name }}
           version: ${{ inputs.version }}
+          TAG_NAMES: ${{ inputs.tag-names }}
           NEXT_BRANCH: ${{ inputs.target-branch }}
           DEFAULT_BRANCH: ${{ inputs.default-branch }}
         run: |
           git config --global user.name ${{ inputs.committer-name }}
           git config --global user.email ${{ inputs.committer-email }}
 
+          # Every tag of a multi-component release points to the same commit of NEXT_BRANCH, so
+          # one release branch named after all of them (e.g release/api-v1.2.0+web-v0.4.0) covers them.
+          read -r -a tags <<<"${TAG_NAMES:-$release_version}"
+          release_name=$(IFS=+; echo "${tags[*]}")
+
           # Create new release branch (e.g release/docs-v1.0.0, release/v1.0.0) from NEXT_BRANCH (e.g dev)
-          git checkout -b release/${{ env.release_version }} ${{ env.NEXT_BRANCH }}
+          git checkout -b "release/$release_name" "$NEXT_BRANCH"
 
           # Merge release branch into the default branch (e.g main)
-          git checkout ${{ env.DEFAULT_BRANCH }}
-          git merge --no-ff release/${{ env.release_version }}
+          git checkout "$DEFAULT_BRANCH"
+          git merge --no-ff "release/$release_name"
 
           # git tag --delete ${{ env.release_version }} # remove release please tag
           # git tag -a ${{ env.release_version }} -m "Tagging version ${{ env.release_version }}" # create new tag on default branch
 
-          git checkout ${{ env.NEXT_BRANCH }}
-          git merge --no-ff ${{ env.release_version }}
-          git branch -d release/${{ env.release_version }}
+          git checkout "$NEXT_BRANCH"
+          git merge --no-ff "$release_version"
+          git branch -d "release/$release_name"
 
-          git merge --no-ff ${{ env.DEFAULT_BRANCH }} # merge main into dev
+          git merge --no-ff "$DEFAULT_BRANCH" # merge main into dev
 
           git push --all && git push --tags

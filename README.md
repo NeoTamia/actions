@@ -274,6 +274,7 @@ gitflow-release:
   with:
     tag-name: "<tag_name>" # Required
     version: "<version>" # Required
+    tag-names: "<tag_names>" # Optional, every tag released together (default: tag-name)
     target-branch: "dev" # Optional
     default-branch: "main" # Optional
     runs-on: "['ubuntu-latest']" # Optional
@@ -284,6 +285,26 @@ gitflow-release:
   # or
   secrets:
     RELEASE_PLEASE_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+```
+
+A manifest release can cut several components in one release pull request (for example
+`api-v1.2.0` and `web-v0.4.0`). Their tags point to the same commit, so promote them once:
+`release-please.yml` exposes every tag of the run as `tag_names`, and `gitflow-release.yml` names
+one release branch after all of them (`release/api-v1.2.0+web-v0.4.0`). Calling it once per
+component would race on pushes to the default branch.
+
+```yaml
+gitflow-release:
+  needs: release-please
+  if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+  uses: NeoTamia/actions/.github/workflows/gitflow-release.yml@main
+  permissions:
+    contents: write
+  secrets: inherit
+  with:
+    tag-name: ${{ fromJSON(needs.release-please.outputs.outputs)[format('{0}--tag_name', fromJSON(needs.release-please.outputs.paths_released)[0])] }}
+    version: ${{ fromJSON(needs.release-please.outputs.outputs)[format('{0}--version', fromJSON(needs.release-please.outputs.paths_released)[0])] }}
+    tag-names: ${{ needs.release-please.outputs.tag_names }}
 ```
 
 - [Template Sync](./.github/workflows/template-sync.yml)
