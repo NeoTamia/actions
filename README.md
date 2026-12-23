@@ -272,9 +272,9 @@ gitflow-release:
   permissions:
     contents: write
   with:
-    tag-name: "<tag_name>" # Required
-    version: "<version>" # Required
-    tag-names: "<tag_names>" # Optional, every tag released together (default: tag-name)
+    tag-name: "<tag_name>" # Required unless tag-names is set
+    version: "<version>" # Optional
+    tag-names: "<tag_names>" # Optional, every tag released together
     target-branch: "dev" # Optional
     default-branch: "main" # Optional
     runs-on: "['ubuntu-latest']" # Optional
@@ -302,8 +302,6 @@ gitflow-release:
     contents: write
   secrets: inherit
   with:
-    tag-name: ${{ fromJSON(needs.release-please.outputs.outputs)[format('{0}--tag_name', fromJSON(needs.release-please.outputs.paths_released)[0])] }}
-    version: ${{ fromJSON(needs.release-please.outputs.outputs)[format('{0}--version', fromJSON(needs.release-please.outputs.paths_released)[0])] }}
     tag-names: ${{ needs.release-please.outputs.tag_names }}
 ```
 

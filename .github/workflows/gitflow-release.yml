@@ -4,15 +4,17 @@ on:
   workflow_call:
     inputs:
       tag-name:
-        description: "Tag name for the release"
-        required: true
+        description: "Tag name for the release. Required unless tag-names is set"
+        required: false
         type: string
+        default: ""
       version:
         description: "Version to be set in the project"
-        required: true
+        required: false
         type: string
+        default: ""
       tag-names:
-        description: "Optional space-separated tags released together (release-please `tag_names` output). One promotion to the default branch covers them all; defaults to tag-name"
+        description: "Space-separated tags released together (release-please `tag_names` output). One promotion to the default branch covers them all; the first one replaces tag-name when that is empty"
         required: false
         type: string
         default: ""
@@ -72,6 +74,7 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Promote the release
+        shell: bash
         env:
           release_version: ${{ inputs.tag-name }}
           version: ${{ inputs.version }}
@@ -85,7 +88,16 @@ jobs:
           # Every tag of a multi-component release points to the same commit of NEXT_BRANCH, so
           # one release branch named after all of them (e.g release/api-v1.2.0+web-v0.4.0) covers them.
           read -r -a tags <<<"${TAG_NAMES:-$release_version}"
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::Set tag-name or tag-names."
+            exit 1
+          fi
+          release_version="${release_version:-${tags[0]}}"
           release_name=$(IFS=+; echo "${tags[*]}")
+          # Keep the branch name well below Git's path limits when many components release at once.
+          if [ "${#release_name}" -gt 100 ]; then
+            release_name="${tags[0]}+$(( ${#tags[@]} - 1 ))-more"
+          fi
 
           # Create new release branch (e.g release/docs-v1.0.0, release/v1.0.0) from NEXT_BRANCH (e.g dev)
           git checkout -b "release/$release_name" "$NEXT_BRANCH"

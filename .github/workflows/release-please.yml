@@ -144,16 +144,23 @@ jobs:
 
       # A manifest release can cut several components at once (api-v1.2.0 web-v0.4.0). The action
       # only exposes them per path, so collect every tag for callers such as gitflow-release.
+      # The outputs include release notes, which can exceed the size of one environment variable,
+      # so they are written to a file. This step never fails the release: tag_names stays empty.
       - name: Collect released tags
         id: released-tags
-        env:
-          OUTPUTS: ${{ toJSON(steps.release-please.outputs) }}
+        if: ${{ steps.release-please.outputs.releases_created == 'true' }}
+        continue-on-error: true
+        shell: bash
         run: |
+          outputs="$RUNNER_TEMP/release-please-outputs.json"
+          cat > "$outputs" <<'RELEASE_PLEASE_OUTPUTS_JSON'
+          ${{ toJSON(steps.release-please.outputs) }}
+          RELEASE_PLEASE_OUTPUTS_JSON
           tags=$(jq -r '
             . as $out
             | (($out.paths_released // "[]") | fromjson)
             | map(if . == "." then $out.tag_name else $out["\(.)--tag_name"] end)
             | map(select(. != null and . != ""))
             | join(" ")
-          ' <<<"$OUTPUTS")
+          ' "$outputs")
           echo "tag_names=$tags" >> "$GITHUB_OUTPUT"
