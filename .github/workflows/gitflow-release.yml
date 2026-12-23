@@ -55,7 +55,7 @@ on:
 
 jobs:
   gitflow-release:
-    name: Gitflow Release
+    name: Gitflow Release - Root
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     permissions:
       contents: write
